@@ -1,3 +1,12 @@
+// * Copyright © 2026  CHENXX & CHENXX.ORG. All rights reserved.
+// * CHENXX.ORG 版权所有，全球范围内保留所有权利。
+// * 项目名称：MarkdownViewer（墨阅）
+// * 开发人员：Chen Xinxing（陈新兴）
+// * 创建日期：2026
+// *
+// * Licensed under the MIT License.
+// * See the LICENSE file in the project root for full license text.
+
 import Foundation
 
 extension Bundle {
@@ -17,5 +26,12 @@ extension Bundle {
         // Fallback to main bundle (where we also copy .lproj files in package_app.sh)
         return Bundle.main
         #endif
+    }
+}
+
+extension String {
+    /// Localized string from `Localizable.strings` in the app resource bundle.
+    static func appLocalized(_ key: String.LocalizationValue) -> String {
+        String(localized: key, bundle: .appResources)
     }
 }
