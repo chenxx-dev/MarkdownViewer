@@ -31,6 +31,8 @@ struct MarkdownViewerApp: App {
         Window(String(localized: "menu.about", bundle: .appResources), id: "about") {
             AboutView()
                 .preferredColorScheme(appTheme.colorScheme)
+                .onAppear { applyAppAppearance(appTheme) }
+                .onChange(of: appTheme) { _, theme in applyAppAppearance(theme) }
         }
         .windowStyle(.hiddenTitleBar)
         .windowResizability(.contentSize)
@@ -41,13 +43,29 @@ struct MarkdownViewerApp: App {
             .frame(minWidth: 600, minHeight: 400)
             .preferredColorScheme(appTheme.colorScheme)
             .onAppear {
+                applyAppAppearance(appTheme)
                 AppDelegate.requestDocumentWindow = {
                     openWindow(id: "document")
                 }
             }
+            .onChange(of: appTheme) { _, theme in
+                applyAppAppearance(theme)
+            }
             .onReceive(NotificationCenter.default.publisher(for: .showAboutWindow)) { _ in
                 openWindow(id: "about")
             }
+    }
+
+    /// `preferredColorScheme(nil)` alone does not always restore Aqua when leaving forced dark; sync AppKit appearance.
+    private func applyAppAppearance(_ theme: AppTheme) {
+        switch theme {
+        case .system:
+            NSApp.appearance = nil
+        case .light:
+            NSApp.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            NSApp.appearance = NSAppearance(named: .darkAqua)
+        }
     }
 }
 
@@ -57,12 +75,15 @@ struct MarkdownViewerApp: App {
     private struct WindowRegistration {
         let scope: WindowCommandScope
         let canReuse: () -> Bool
+        let hasUnsavedChanges: () -> Bool
+        let prepareToClose: () async -> Bool
         let openURL: (URL) -> Void
     }
 
     @MainActor private static var queuedOpenURLs: [URL] = []
     @MainActor private static var windowRegistrations: [WindowRegistration] = []
     @MainActor static var requestDocumentWindow: (() -> Void)?
+    private var isPreparingTermination = false
 
     func application(_ application: NSApplication, open urls: [URL]) {
         urls.forEach(Self.routeOpenURL)
@@ -84,10 +105,20 @@ struct MarkdownViewerApp: App {
     static func registerWindow(
         scope: WindowCommandScope,
         canReuse: @escaping () -> Bool,
+        hasUnsavedChanges: @escaping () -> Bool,
+        prepareToClose: @escaping () async -> Bool,
         openURL: @escaping (URL) -> Void
     ) {
         unregisterWindow(scope: scope)
-        windowRegistrations.append(WindowRegistration(scope: scope, canReuse: canReuse, openURL: openURL))
+        windowRegistrations.append(
+            WindowRegistration(
+                scope: scope,
+                canReuse: canReuse,
+                hasUnsavedChanges: hasUnsavedChanges,
+                prepareToClose: prepareToClose,
+                openURL: openURL
+            )
+        )
     }
 
     static func unregisterWindow(scope: WindowCommandScope) {
@@ -104,5 +135,24 @@ struct MarkdownViewerApp: App {
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let pending = Self.windowRegistrations.filter { $0.hasUnsavedChanges() }
+        guard !pending.isEmpty else { return .terminateNow }
+        guard !isPreparingTermination else { return .terminateLater }
+
+        isPreparingTermination = true
+        Task { @MainActor in
+            for registration in pending.reversed() {
+                guard await registration.prepareToClose() else {
+                    isPreparingTermination = false
+                    sender.reply(toApplicationShouldTerminate: false)
+                    return
+                }
+            }
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
     }
 }

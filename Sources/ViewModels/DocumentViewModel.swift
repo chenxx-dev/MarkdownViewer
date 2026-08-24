@@ -7,16 +7,56 @@
 // * Licensed under the MIT License.
 // * See the LICENSE file in the project root for full license text.
 
+import AppKit
 import Foundation
 import SwiftUI
+import UniformTypeIdentifiers
+
+/// 串行执行文档写入，并丢弃晚到的旧保存请求。
+private actor DocumentWriter {
+    private var latestSequence = 0
+
+    func write(_ text: String, to url: URL, sequence: Int) throws -> Bool {
+        guard sequence >= latestSequence else { return false }
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        latestSequence = sequence
+        return true
+    }
+}
+
+/// 串行执行 Markdown 解析；等待中的旧任务被取消后会在进入解析前直接退出。
+private actor MarkdownParsePipeline {
+    struct Output: Sendable {
+        let html: String
+        let characterCount: Int
+        let lineCount: Int
+        let headings: [MarkdownParser.Heading]
+    }
+
+    private let parser = MarkdownParser()
+
+    func parse(_ markdown: String, relativeTo directory: URL?) -> Output? {
+        guard !Task.isCancelled else { return nil }
+
+        let result = parser.parse(markdown)
+        guard !Task.isCancelled else { return nil }
+
+        return Output(
+            html: LocalAssetService.rewriteImageSources(
+                in: result.html,
+                relativeTo: directory
+            ),
+            characterCount: result.characterCount,
+            lineCount: result.lineCount,
+            headings: result.headings
+        )
+    }
+}
 
 /// Core ViewModel managing file state, editing mode, and preview rendering.
 @Observable
 @MainActor
 final class DocumentViewModel {
-    // MARK: - Services
-
-    let fileService = FileService()
     // MARK: - Content State
 
     /// The markdown source text
@@ -24,19 +64,85 @@ final class DocumentViewModel {
 
     /// Rendered HTML for the WKWebView preview
     private(set) var renderedHTML: String = ""
-    private(set) var wordCount: Int = 0
+    private(set) var previewCSS: String = ""
     private(set) var characterCount: Int = 0
+    private(set) var lineCount: Int = 0
     private(set) var headings: [MarkdownParser.Heading] = []
     private(set) var isRendering = false
-    
+
     /// 当前正在阅读的标题 ID（用于侧边栏高亮）
     var activeHeadingID: String?
+
+    // MARK: - Search State
+
+    /// Whether the search overlay is presented
+    var isSearchPresented: Bool = false {
+        didSet {
+            if !isSearchPresented {
+                searchQuery = ""
+            }
+        }
+    }
+
+    /// Current active search term
+    var searchQuery: String = "" {
+        didSet {
+            currentSearchMatchIndex = 0
+            totalSearchMatchesCount = 0
+            NotificationCenter.default.post(
+                name: .didUpdateSearchQuery,
+                object: self,
+                userInfo: ["query": searchQuery]
+            )
+        }
+    }
+
+    /// 0-based index of the currently highlighted match
+    var currentSearchMatchIndex: Int = 0
+
+    /// Total count of keyword matches found
+    var totalSearchMatchesCount: Int = 0
+
+    /// Jump to the next match
+    func searchNext() {
+        guard totalSearchMatchesCount > 0 else { return }
+        currentSearchMatchIndex = (currentSearchMatchIndex + 1) % totalSearchMatchesCount
+        NotificationCenter.default.post(
+            name: .didNavigateSearchMatch,
+            object: self,
+            userInfo: ["index": currentSearchMatchIndex]
+        )
+    }
+
+    /// Jump to the previous match
+    func searchPrev() {
+        guard totalSearchMatchesCount > 0 else { return }
+        currentSearchMatchIndex = (currentSearchMatchIndex - 1 + totalSearchMatchesCount) % totalSearchMatchesCount
+        NotificationCenter.default.post(
+            name: .didNavigateSearchMatch,
+            object: self,
+            userInfo: ["index": currentSearchMatchIndex]
+        )
+    }
+
+    /// Invoked when the web page reports the match count
+    func updateSearchMatchesCount(_ count: Int) {
+        totalSearchMatchesCount = count
+        if totalSearchMatchesCount > 0 && currentSearchMatchIndex >= totalSearchMatchesCount {
+            currentSearchMatchIndex = totalSearchMatchesCount - 1
+        }
+    }
 
     // MARK: - File State
 
     /// Currently opened file URL; nil when showing default README
     var fileURL: URL? {
-        didSet { updateWindowTitle(); _cachedCSS = nil; _cachedBase = nil }
+        didSet {
+            updateWindowTitle()
+            _cachedCSS = nil
+            _cachedBaseURL = nil
+            Task { await refreshCSS() }
+        }
     }
 
     /// Whether the document has unsaved changes
@@ -53,14 +159,17 @@ final class DocumentViewModel {
     /// Split direction in editing mode
     var splitOrientation: SplitOrientation = .horizontal
 
-    /// Custom CSS file URL for preview styling (from Settings)
+    /// Settings 窗口写入 UserDefaults 后同步到当前文档窗口。
     @ObservationIgnored
-    @AppStorage("userCustomCSSPath") var customCSSPath: String = "" {
-        didSet { _cachedCSS = nil }
-    }
+    private var customCSSPath = UserDefaults.standard.string(forKey: "userCustomCSSPath") ?? ""
 
     /// Window title
     private(set) var windowTitle: String = "README.md"
+
+    /// Title shown in the window chrome; appends * when there are unsaved changes.
+    var displayedWindowTitle: String {
+        isDirty ? "\(windowTitle)*" : windowTitle
+    }
 
     var canReuseForExternalOpen: Bool {
         fileURL == nil && !isDirty
@@ -91,28 +200,18 @@ final class DocumentViewModel {
 
     // MARK: - Private
 
-    private let parser = MarkdownParser()
+    private let parsePipeline = MarkdownParsePipeline()
     private var debounceTask: Task<Void, Never>?
     private var pendingOpenURL: URL?
     private var _cachedCSS: String?
-    private var _cachedBase: (baseURL: URL?, basePath: String)?
+    private var _cachedBaseURL: URL?
     private var originalText: String = ""
     private var parseRevision = 0
-
-    /// Bumps when a new on-disk file load should own sidebar security scope / completion.
-    private var sidebarDirLoadGeneration = 0
-    /// Keeps `startAccessingSecurityScopedResource` active on the opened document while the sidebar enumerates its parent directory (see `FileService.loadFolder`).
-    private var retainedSidebarSecurityFileURL: URL?
-
-    private enum DefaultsKey {
-        static let customCSSBookmark = "userCustomCSSBookmark"
-    }
-
-    init() {
-        fileService.onFolderDidChange = { [weak self] in
-            self?._cachedBase = nil
-        }
-    }
+    private let documentWriter = DocumentWriter()
+    private var saveSequence = 0
+    @ObservationIgnored weak var documentWindow: NSWindow?
+    /// Bumps on each `openFile` so stale async loads cannot overwrite the current document.
+    private var openGeneration = 0
 
     // MARK: - Lifecycle
 
@@ -121,7 +220,7 @@ final class DocumentViewModel {
         // If a file was already opened, don't overwrite it.
         if fileURL != nil { return }
 
-        if let url = AppDelegate.consumeQueuedOpenURL() {
+        if let url = Self.lastQueuedOpenURL() {
             openFile(url)
             return
         }
@@ -141,7 +240,7 @@ final class DocumentViewModel {
         try? await Task.sleep(for: .milliseconds(250))
         guard fileURL == nil else { return }
 
-        if let url = AppDelegate.consumeQueuedOpenURL() {
+        if let url = Self.lastQueuedOpenURL() {
             openFile(url)
             return
         }
@@ -154,7 +253,6 @@ final class DocumentViewModel {
 
     /// Load the bundled README.md
     func loadDefaultReadme() {
-        endRetainedSidebarSecurityScope()
         if let url = Bundle.appResources.url(forResource: "README", withExtension: "md"),
            let content = try? String(contentsOf: url, encoding: .utf8) {
             text = content
@@ -172,52 +270,39 @@ final class DocumentViewModel {
     /// Open a file from URL
     func openFile(_ url: URL) {
         let target = url.standardized
-        if fileURL?.standardized == target {
-            _ = syncFolderSidebar(for: target, parentURL: nil, retainedAccessGeneration: nil)
-            return
-        }
+        if fileURL?.standardized == target { return }
         if pendingOpenURL == target { return }
 
         debounceTask?.cancel()
         parseRevision += 1
+        openGeneration += 1
+        let generation = openGeneration
         pendingOpenURL = target
 
         Task {
             do {
-                defer { pendingOpenURL = nil }
-                
-                // Perform file access and reading on a background task
-                let (content, parentURL) = try await Task.detached(priority: .userInitiated) {
-                    try Self.withSecurityScopedAccess(to: target) {
-                        let data = try String(contentsOf: target, encoding: .utf8)
-                        let parent = target.deletingLastPathComponent()
-                        return (data, parent)
-                    }
+                defer {
+                    if pendingOpenURL == target { pendingOpenURL = nil }
+                }
+
+                let content = try await Task.detached(priority: .userInitiated) {
+                    try String(contentsOf: target, encoding: .utf8)
                 }.value
+
+                guard generation == openGeneration else { return }
 
                 self.text = content
                 self.fileURL = target
                 self.originalText = content
                 self.isDirty = false
                 self.isRendering = true
+                self.characterCount = content.count
 
-                // Phase 1: fast partial preview (MainActor)
-                let quick = parser.parseFirstChunk(content, lineLimit: 200)
-                renderedHTML = quick.html
-                characterCount = content.count
-
-                // Phase 2: full parse on background
                 let revision = nextParseRevision()
-                Task { await runAsyncParse(content, skipWordCount: false, revision: revision) }
-
-                sidebarDirLoadGeneration += 1
-                let loadGen = sidebarDirLoadGeneration
-                beginRetainedSidebarSecurityScope(for: target)
-                let scheduled = syncFolderSidebar(for: target, parentURL: parentURL, retainedAccessGeneration: loadGen)
-                if !scheduled {
-                    endRetainedSidebarSecurityScope()
-                }
+                await runAsyncParse(content, revision: revision)
             } catch {
+                guard generation == openGeneration else { return }
+                isRendering = false
                 errorMessage = String(localized: "error.open", bundle: .appResources) + ": " + error.localizedDescription
             }
         }
@@ -225,15 +310,12 @@ final class DocumentViewModel {
 
     /// Show open panel and open selected file
     func openFilePanel() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.allowedContentTypes = [.markdown]
-        panel.message = String(localized: "dialog.openFile", bundle: .appResources)
-
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        openFile(url)
+        Task {
+            guard let url = await chooseOpenURL() else { return }
+            if fileURL?.standardized == url.standardized { return }
+            guard await prepareForDestructiveAction() else { return }
+            openFile(url)
+        }
     }
 
     /// Save current content to file
@@ -243,34 +325,52 @@ final class DocumentViewModel {
             return
         }
 
-        do {
-            try Self.withSecurityScopedAccess(to: url) {
-                try text.write(to: url, atomically: true, encoding: .utf8)
-            }
-            originalText = text
-            isDirty = false
-        } catch {
-            errorMessage = String(localized: "error.save", bundle: .appResources) + error.localizedDescription
+        Task {
+            _ = await saveCurrentContent(to: url, adoptingURL: false)
         }
     }
 
     /// Save As: prompt for new location
     func saveFileAs() {
-        let panel = NSSavePanel()
-        panel.allowedContentTypes = [.markdown]
-        panel.nameFieldStringValue = fileURL?.lastPathComponent ?? "Untitled.md"
+        Task {
+            guard let url = await chooseSaveURL() else { return }
+            _ = await saveCurrentContent(to: url, adoptingURL: true)
+        }
+    }
 
-        guard panel.runModal() == .OK, let url = panel.url else { return }
+    /// 在打开其他文件、关闭窗口或退出应用前完成保存／放弃／取消决策。
+    func prepareForDestructiveAction() async -> Bool {
+        guard isDirty else { return true }
 
-        do {
-            try Self.withSecurityScopedAccess(to: url) {
-                try text.write(to: url, atomically: true, encoding: .utf8)
+        let alert = NSAlert()
+        alert.messageText = String(localized: "document.unsaved.title", bundle: .appResources)
+        alert.informativeText = String(
+            format: String(localized: "document.unsaved.message", bundle: .appResources),
+            windowTitle
+        )
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: String(localized: "document.unsaved.save", bundle: .appResources))
+        alert.addButton(withTitle: String(localized: "document.unsaved.discard", bundle: .appResources))
+        alert.addButton(withTitle: String(localized: "document.unsaved.cancel", bundle: .appResources))
+
+        let response = await modalResponse(for: alert)
+        switch response {
+        case .alertFirstButtonReturn:
+            let targetURL: URL
+            if let fileURL {
+                targetURL = fileURL
+            } else {
+                guard let selectedURL = await chooseSaveURL() else { return false }
+                targetURL = selectedURL
             }
-            fileURL = url
-            originalText = text
+            return await saveCurrentContent(to: targetURL, adoptingURL: fileURL == nil)
+        case .alertSecondButtonReturn:
+            text = originalText
             isDirty = false
-        } catch {
-            errorMessage = String(localized: "error.saveAs", bundle: .appResources) + error.localizedDescription
+            Task { await parseProgressive() }
+            return true
+        default:
+            return false
         }
     }
 
@@ -285,46 +385,31 @@ final class DocumentViewModel {
         debounceTask = Task {
             try? await Task.sleep(for: .milliseconds(80))
             guard !Task.isCancelled else { return }
-            await parseFull(skipWordCount: false)
+            let revision = nextParseRevision()
+            isRendering = true
+            await runAsyncParse(text, revision: revision)
         }
     }
 
-    /// Progressive: sync Phase 1 for instant preview, then async Phase 2.
+    /// Single async parse path. Parsing and local-image URL rewriting run off-main.
     private func parseProgressive() async {
-        let markdown = self.text
-
-        // Phase 1: SYNC on MainActor — limited lines for instant response
-        let quick = parser.parseFirstChunk(markdown, lineLimit: 50)
-        renderedHTML = quick.html
-        characterCount = markdown.count
-
-        // Phase 2: full parse on background
+        characterCount = text.count
         isRendering = true
         let revision = nextParseRevision()
-        await runAsyncParse(markdown, skipWordCount: false, revision: revision)
+        await runAsyncParse(text, revision: revision)
     }
 
-    private func parseFull(skipWordCount: Bool) async {
-        let markdown = self.text
-        let revision = nextParseRevision()
-        isRendering = true
-        await runAsyncParse(markdown, skipWordCount: skipWordCount, revision: revision)
-    }
-
-    /// Shared async parse runner — single code path for all full-parse calls.
-    private func runAsyncParse(_ markdown: String, skipWordCount: Bool, revision: Int) async {
-        let parser = self.parser
-        let result = await Task.detached(priority: .userInitiated) {
-            await parser.parse(markdown, skipWordCount: skipWordCount)
-        }.value
+    private func runAsyncParse(_ markdown: String, revision: Int) async {
+        let directory = fileURL?.deletingLastPathComponent()
+        guard let output = await parsePipeline.parse(markdown, relativeTo: directory) else {
+            return
+        }
 
         guard revision == parseRevision else { return }
-        renderedHTML = result.html
-        if !skipWordCount {
-            wordCount = result.wordCount
-        }
-        characterCount = result.characterCount
-        headings = result.headings
+        renderedHTML = output.html
+        characterCount = output.characterCount
+        lineCount = output.lineCount
+        headings = output.headings
         isRendering = false
     }
     // MARK: - View Toggles
@@ -346,46 +431,60 @@ final class DocumentViewModel {
     /// Request a scroll to a specific heading in the preview.
     func scrollToHeading(_ heading: MarkdownParser.Heading, scope: WindowCommandScope) {
         NotificationCenter.default.post(
-            name: .scrollToHeading,
+            name: .executeScrollJS,
             object: scope,
             userInfo: ["anchorID": heading.anchorID]
         )
     }
 
     // MARK: - CSS Resolution
-    
+
+    /// 响应 SettingsView 通过独立 `@AppStorage` 实例写入的 CSS 路径变更。
+    func userDefaultsDidChange() {
+        let updatedPath = UserDefaults.standard.string(forKey: "userCustomCSSPath") ?? ""
+        guard updatedPath != customCSSPath else { return }
+        customCSSPath = updatedPath
+        _cachedCSS = nil
+        Task { await refreshCSS() }
+    }
+
     /// Resolve the CSS to use for preview: per-file CSS → settings CSS → default
-    func resolvedCSS() -> String {
-        if let cached = _cachedCSS { return cached }
-        let css: String
-        // 1. Check for per-file CSS (same name, .css extension)
+    private func refreshCSS() async {
+        if let cached = _cachedCSS {
+            previewCSS = cached
+            return
+        }
+
+        let fileURL = self.fileURL
+        let customCSSPath = self.customCSSPath
+        let css = await Task.detached(priority: .utility) {
+            Self.loadCSS(fileURL: fileURL, customCSSPath: customCSSPath)
+        }.value
+
+        guard self.fileURL == fileURL, self.customCSSPath == customCSSPath else { return }
+        if !css.isEmpty {
+            _cachedCSS = css
+        }
+        previewCSS = css
+    }
+
+    nonisolated private static func loadCSS(fileURL: URL?, customCSSPath: String) -> String {
+        // 1. Per-file CSS (same basename, .css extension, same directory)
         if let fileURL = fileURL {
             let cssURL = fileURL.deletingPathExtension().appendingPathExtension("css")
-            if let perFileCSS = try? Self.withSecurityScopedAccess(to: fileURL, {
-                try String(contentsOf: cssURL, encoding: .utf8)
-            }) {
-                css = perFileCSS
-                _cachedCSS = css
-                return css
+            if let perFileCSS = try? String(contentsOf: cssURL, encoding: .utf8) {
+                return perFileCSS
             }
         }
-        // 2. Check settings custom CSS path
-        if let cssURL = Self.resolveSecurityScopedBookmark(forKey: DefaultsKey.customCSSBookmark)
-            ?? (!customCSSPath.isEmpty ? URL(fileURLWithPath: customCSSPath) : nil) {
-            if let userCSS = try? Self.withSecurityScopedAccess(to: cssURL, {
-                try String(contentsOf: cssURL, encoding: .utf8)
-            }) {
-                css = userCSS
-                _cachedCSS = css
-                return css
-            }
+        // 2. User-configured custom CSS path
+        if !customCSSPath.isEmpty,
+           let userCSS = try? String(contentsOf: URL(fileURLWithPath: customCSSPath), encoding: .utf8) {
+            return userCSS
         }
-        // 3. Default bundled CSS
+        // 3. Bundled default
         if let url = Bundle.appResources.url(forResource: "default", withExtension: "css"),
            let defaultCSS = try? String(contentsOf: url, encoding: .utf8) {
-            css = defaultCSS
-            _cachedCSS = css
-            return css
+            return defaultCSS
         }
         // Don't cache empty CSS — allows retry on next call
         return ""
@@ -393,43 +492,13 @@ final class DocumentViewModel {
 
     // MARK: - Base URL Resolution for Preview
 
-    /// Returns the (baseURL, basePath) for WKWebView.
-    /// baseURL is the highest authorized directory we can use as origin.
-    /// basePath is the relative path from baseURL to the markdown file's directory.
-    func resolveRenderingBase() -> (baseURL: URL?, basePath: String) {
-        if let cached = _cachedBase { return cached }
-        let result = computeRenderingBase()
-        _cachedBase = result
-        return result
-    }
-
-    private func computeRenderingBase() -> (baseURL: URL?, basePath: String) {
-        guard let fileURL = fileURL else { return (nil, "") }
-        
-        let fileDir = fileURL.deletingLastPathComponent().standardized
-        
-        // If we have a folder open in the sidebar, use it as root to allow relative paths above the file
-        if let rootURL = fileService.currentFolderURL?.standardized {
-            let rootPath = rootURL.path(percentEncoded: false)
-            let filePath = fileURL.path(percentEncoded: false)
-            
-            if Self.path(filePath, isInsideOrEqualTo: rootPath) {
-                // File is inside the root folder.
-                let fileDirPath = fileDir.path(percentEncoded: false)
-                let relativePath = String(fileDirPath.dropFirst(rootPath.count))
-                
-                let parts = relativePath.components(separatedBy: "/")
-                    .filter { !$0.isEmpty }
-                
-                let encodedParts = parts.map { $0.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? $0 }
-                let basePath = encodedParts.isEmpty ? "" : encodedParts.joined(separator: "/") + "/"
-                
-                return (rootURL, basePath)
-            }
-        }
-        
-        // Fallback: Use the file's directory as root
-        return (fileDir, "")
+    /// `file://` directory of the open document, used as WKWebView `baseURL`. `nil` for the default README.
+    func resolveRenderingBase() -> URL? {
+        if let cached = _cachedBaseURL { return cached }
+        guard let fileURL else { return nil }
+        let base = fileURL.deletingLastPathComponent().standardized
+        _cachedBaseURL = base
+        return base
     }
 
     // MARK: - Private Helpers
@@ -447,96 +516,84 @@ final class DocumentViewModel {
         return parseRevision
     }
 
-    @discardableResult
-    private func syncFolderSidebar(
-        for fileURL: URL,
-        parentURL: URL? = nil,
-        retainedAccessGeneration: Int? = nil
-    ) -> Bool {
-        let parentURL = (parentURL ?? fileURL.deletingLastPathComponent()).standardized
+    private func saveCurrentContent(to url: URL, adoptingURL: Bool) async -> Bool {
+        let snapshot = text
+        saveSequence += 1
+        let sequence = saveSequence
 
-        // Always create a minimal tree showing at least the current file.
-        // This guarantees the Files tab is never blank, even if async loadFolder fails.
-        if fileService.rootNode == nil || fileService.currentFolderURL?.standardized != parentURL {
-            fileService.setPlaceholderTree(for: parentURL, selectedFile: fileURL)
+        do {
+            let didWrite = try await documentWriter.write(snapshot, to: url, sequence: sequence)
+            guard didWrite, sequence == saveSequence else { return true }
+
+            if adoptingURL {
+                fileURL = url
+            }
+            originalText = snapshot
+            isDirty = (text != snapshot)
+
+            if adoptingURL {
+                let revision = nextParseRevision()
+                isRendering = true
+                await runAsyncParse(text, revision: revision)
+            }
+            return true
+        } catch {
+            guard sequence == saveSequence else { return false }
+            let key = adoptingURL ? "error.saveAs" : "error.save"
+            errorMessage = String(localized: String.LocalizationValue(key), bundle: .appResources)
+                + ": " + error.localizedDescription
+            return false
         }
+    }
 
-        if let currentFolder = fileService.currentFolderURL?.standardized {
-            let currentPath = currentFolder.path(percentEncoded: false)
-            let filePath = fileURL.path(percentEncoded: false)
-            // Do not skip `loadFolder` while only a placeholder tree is shown (`rootNode != nil` alone is insufficient).
-            if Self.path(filePath, isInsideOrEqualTo: currentPath),
-               fileService.completedFolderLoadURL?.standardized == currentFolder,
-               fileService.rootNode != nil {
-                return false
+    private func chooseOpenURL() async -> URL? {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        panel.allowedContentTypes = [.markdown]
+        panel.message = String(localized: "dialog.openFile", bundle: .appResources)
+        return await selectedURL(from: panel)
+    }
+
+    private func chooseSaveURL() async -> URL? {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.markdown]
+        panel.nameFieldStringValue = fileURL?.lastPathComponent ?? "Untitled.md"
+        return await selectedURL(from: panel)
+    }
+
+    private func selectedURL(from panel: NSSavePanel) async -> URL? {
+        guard let documentWindow else {
+            return panel.runModal() == .OK ? panel.url : nil
+        }
+        return await withCheckedContinuation { continuation in
+            panel.beginSheetModal(for: documentWindow) { response in
+                continuation.resume(returning: response == .OK ? panel.url : nil)
             }
         }
-
-        let onLoadFinished: (@MainActor () -> Void)?
-        if let gen = retainedAccessGeneration {
-            onLoadFinished = { [weak self] in
-                guard let self else { return }
-                guard gen == self.sidebarDirLoadGeneration else { return }
-                self.endRetainedSidebarSecurityScope()
-            }
-        } else {
-            onLoadFinished = nil
-        }
-
-        fileService.loadFolder(at: parentURL, selecting: fileURL, onLoadFinished: onLoadFinished)
-        return true
     }
 
-    private func beginRetainedSidebarSecurityScope(for fileURL: URL) {
-        endRetainedSidebarSecurityScope()
-        let url = fileURL.standardized
-        if url.startAccessingSecurityScopedResource() {
-            retainedSidebarSecurityFileURL = url
-        }
-    }
-
-    private func endRetainedSidebarSecurityScope() {
-        if let url = retainedSidebarSecurityFileURL {
-            url.stopAccessingSecurityScopedResource()
-            retainedSidebarSecurityFileURL = nil
-        }
-    }
-
-    private nonisolated static func withSecurityScopedAccess<T>(
-        to url: URL,
-        _ body: () throws -> T
-    ) rethrows -> T {
-        let didAccess = url.startAccessingSecurityScopedResource()
-        defer {
-            if didAccess {
-                url.stopAccessingSecurityScopedResource()
+    private func modalResponse(for alert: NSAlert) async -> NSApplication.ModalResponse {
+        guard let documentWindow else { return alert.runModal() }
+        return await withCheckedContinuation { continuation in
+            alert.beginSheetModal(for: documentWindow) { response in
+                continuation.resume(returning: response)
             }
         }
-        return try body()
     }
 
-    private nonisolated static func resolveSecurityScopedBookmark(forKey key: String) -> URL? {
-        guard let data = UserDefaults.standard.data(forKey: key) else { return nil }
-        var isStale = false
-        return try? URL(
-            resolvingBookmarkData: data,
-            options: [.withSecurityScope],
-            relativeTo: nil,
-            bookmarkDataIsStale: &isStale
-        )
+    /// Drains Launch Services queue; returns the last URL when multiple files were queued.
+    private static func lastQueuedOpenURL() -> URL? {
+        var last: URL?
+        while let url = AppDelegate.consumeQueuedOpenURL() {
+            last = url
+        }
+        return last
     }
 
-    private nonisolated static func path(_ path: String, isInsideOrEqualTo rootPath: String) -> Bool {
-        if path == rootPath { return true }
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        return path.hasPrefix(prefix)
-    }
+}
 
-    var lineCount: Int {
-        if text.isEmpty { return 0 }
-        var count = 0
-        text.enumerateLines { _, _ in count += 1 }
-        return count
-    }
-
+extension UTType {
+    static let markdown = UTType(importedAs: "net.daringfireball.markdown")
 }

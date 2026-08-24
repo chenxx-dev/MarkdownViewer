@@ -42,6 +42,7 @@ enum AppTheme: String, CaseIterable, Identifiable {
 struct SettingsView: View {
     @AppStorage("userCustomCSSPath") private var customCSSPath: String = ""
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
+    @AppStorage("allowRemoteImages") private var allowRemoteImages = false
 
     var body: some View {
         Form {
@@ -79,7 +80,6 @@ struct SettingsView: View {
                         if !customCSSPath.isEmpty {
                             Button {
                                 customCSSPath = ""
-                                UserDefaults.standard.removeObject(forKey: Self.customCSSBookmarkKey)
                             } label: {
                                 Image(systemName: "xmark.circle.fill")
                                     .foregroundColor(.secondary)
@@ -94,14 +94,22 @@ struct SettingsView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
+
+            Section(header: Text(String(localized: "settings.privacy", bundle: .appResources))) {
+                Toggle(
+                    String(localized: "settings.allowRemoteImages", bundle: .appResources),
+                    isOn: $allowRemoteImages
+                )
+                Text(String(localized: "settings.allowRemoteImagesDesc", bundle: .appResources))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .formStyle(.grouped)
-        .frame(width: 450, height: 320)
+        .frame(width: 450, height: 390)
     }
 
     // MARK: - Helpers
-
-    private static let customCSSBookmarkKey = "userCustomCSSBookmark"
 
     private func selectCSSFile() {
         let panel = NSOpenPanel()
@@ -110,17 +118,8 @@ struct SettingsView: View {
         panel.canChooseFiles = true
         panel.allowedContentTypes = [.css]
 
-        if panel.runModal() == .OK {
-            guard let url = panel.url else { return }
+        if panel.runModal() == .OK, let url = panel.url {
             customCSSPath = url.path
-
-            if let bookmark = try? url.bookmarkData(
-                options: [.withSecurityScope],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            ) {
-                UserDefaults.standard.set(bookmark, forKey: Self.customCSSBookmarkKey)
-            }
         }
     }
 }

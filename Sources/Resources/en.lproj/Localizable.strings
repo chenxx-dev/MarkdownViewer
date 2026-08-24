@@ -55,10 +55,20 @@
 "settings.comingSoon" = "More general settings coming soon...";
 
 // Toolbar Tooltips
+"toolbar.toggleSidebar" = "Toggle Sidebar";
+"toolbar.openFile.title" = "Open";
 "toolbar.openFile" = "Open File (⌘O)";
+"toolbar.saveFile.title" = "Save";
+"toolbar.saveFile" = "Save File (⌘S)";
+"toolbar.dirtyIndicator" = "Unsaved changes";
+"toolbar.editMode.title" = "Edit";
 "toolbar.editMode" = "Switch to Edit Mode (⌘E)";
+"toolbar.previewMode.title" = "Preview";
 "toolbar.previewMode" = "Switch to Preview Mode (⌘E)";
+"toolbar.toggleSplit.title" = "Split";
 "toolbar.toggleSplit" = "Toggle Split Orientation (⌘\\)";
+"toolbar.typography.title" = "Type";
+"toolbar.export.title" = "Export";
 
 // Common
 "common.error" = "Error";
@@ -94,7 +104,7 @@
 - **No Information Collection**: The app does not require user registration or login, and does not collect any personal information such as name, email, or location.
 - **Local Processing**: All Markdown parsing, rendering, and storage are done locally on your device. Data is never uploaded to any server.
 - **No Trackers**: The app does not contain any third-party SDKs, advertising plugins, or analytics tools.
-- **File Access**: The app only accesses specific files or folders when you explicitly authorize it via the file picker or drag-and-drop.
+- **File Access**: The current release is a non-sandboxed local tool. It reads Markdown and related same-directory resources only when you open a file.
 
 ## Contact Us
 
@@ -124,3 +134,47 @@ A lightweight Markdown viewer built for macOS.
 - Support for custom CSS stylesheets
 - Open via CLI: `open -a \"MarkdownViewer\" file.md`
 ";
+
+// Search
+"search.placeholder" = "Find";
+"search.matchCount" = "Current match";
+"search.prev" = "Previous Match (Shift+Enter)";
+"search.next" = "Next Match (Enter)";
+"search.close" = "Close Search (Esc)";
+
+// Typography
+"typography.title" = "Typography Settings";
+"typography.font" = "Reading Font";
+"typography.fontSize" = "Font Size";
+"typography.lineHeight" = "Line Height";
+"typography.theme" = "Immersive Theme";
+"typography.theme.light" = "Minimal Light";
+"typography.theme.dark" = "Elegant Dark";
+"typography.theme.sepia" = "Retro Sepia";
+"typography.theme.ocean" = "Calm Ocean";
+
+// Export
+"export.title" = "Pro Export";
+"export.format" = "Export Format";
+"export.format.pdf" = "PDF Document";
+"export.format.docx" = "Word Document (.docx)";
+"export.margin" = "Page Margin (pt)";
+"export.includeTOC" = "Include Table of Contents (TOC)";
+"export.syntaxHighlight" = "Retain Code Highlight";
+"export.embedImages" = "Inline Images Offline";
+"export.applyCSS" = "Apply Custom Stylesheet";
+"export.generate" = "Generate Export File";
+"export.success" = "Export Successful";
+"export.failed" = "Export Failed: ";
+
+// Privacy
+"settings.privacy" = "Privacy";
+"settings.allowRemoteImages" = "Load Remote Images";
+"settings.allowRemoteImagesDesc" = "Disabled by default to prevent documents from contacting external servers.";
+
+// Unsaved document
+"document.unsaved.title" = "Do you want to save your changes?";
+"document.unsaved.message" = "Your changes to “%@” will be lost if you don’t save them.";
+"document.unsaved.save" = "Save";
+"document.unsaved.discard" = "Don’t Save";
+"document.unsaved.cancel" = "Cancel";

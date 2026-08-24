@@ -24,9 +24,16 @@ private enum EditorFormatActions {
 struct EditorView: View {
     @Binding var text: String
     let commandScope: WindowCommandScope
+    let scrollSyncCommand: ScrollSyncCommand?
+    let onScroll: (Double) -> Void
 
     var body: some View {
-        MarkdownTextEditor(text: $text, commandScope: commandScope)
+        MarkdownTextEditor(
+            text: $text,
+            commandScope: commandScope,
+            scrollSyncCommand: scrollSyncCommand,
+            onScroll: onScroll
+        )
             .background(Color(nsColor: .textBackgroundColor))
     }
 }
@@ -36,7 +43,22 @@ struct EditorView: View {
 struct MarkdownTextEditor: NSViewRepresentable {
     @Binding var text: String
     let commandScope: WindowCommandScope
-    @AppStorage("editorFontSize") private var fontSize: Double = 14
+    let scrollSyncCommand: ScrollSyncCommand?
+    let onScroll: (Double) -> Void
+    @AppStorage("editorFontSize") private var fontSize: Double = 15.0
+    @AppStorage("editorFontFamily") private var fontFamily: String = "SF Pro"
+
+    private var editorFont: NSFont {
+        switch fontFamily {
+        case "SF Mono":
+            return NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        case "New York":
+            return NSFont(name: "New York", size: fontSize)
+                ?? NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        default:
+            return NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        }
+    }
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -49,7 +71,7 @@ struct MarkdownTextEditor: NSViewRepresentable {
         }
 
         // Editor appearance
-        textView.font = NSFont.monospacedSystemFont(ofSize: fontSize, weight: .regular)
+        textView.font = editorFont
         textView.textColor = NSColor.labelColor
         textView.backgroundColor = NSColor.textBackgroundColor
         textView.insertionPointColor = NSColor.controlAccentColor
@@ -62,7 +84,7 @@ struct MarkdownTextEditor: NSViewRepresentable {
         textView.isIncrementalSearchingEnabled = true
 
         // Layout
-        textView.textContainerInset = NSSize(width: 20, height: 16)
+        textView.textContainerInset = NSSize(width: 20, height: 72)
         textView.isHorizontallyResizable = false
         textView.isVerticallyResizable = true
         textView.autoresizingMask = [.width]
@@ -81,7 +103,6 @@ struct MarkdownTextEditor: NSViewRepresentable {
         scrollView.hasHorizontalScroller = false
         scrollView.autohidesScrollers = true
         scrollView.drawsBackground = false
-
         context.coordinator.textView = textView
         context.coordinator.scrollView = scrollView
         context.coordinator.setupScrollSync()
@@ -91,12 +112,35 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         guard let textView = scrollView.documentView as? NSTextView else { return }
+        context.coordinator.parent = self
 
-        // Only update if text actually changed externally (avoid feedback loop)
-        if textView.string != text {
+        if textView.font != editorFont {
+            textView.font = editorFont
+        }
+
+        // 本地输入已由 delegate 同步；只在打开、放弃等外部变更时重写全文。
+        if context.coordinator.lastKnownText != text {
             let selectedRanges = textView.selectedRanges
             textView.string = text
-            textView.selectedRanges = selectedRanges
+            context.coordinator.lastKnownText = text
+            textView.selectedRanges = clampedRanges(selectedRanges, maxLength: (text as NSString).length)
+        }
+
+        if let scrollSyncCommand {
+            context.coordinator.applyScrollCommandIfNeeded(scrollSyncCommand)
+        }
+    }
+
+    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) {
+        coordinator.cleanup()
+    }
+
+    private func clampedRanges(_ ranges: [NSValue], maxLength: Int) -> [NSValue] {
+        ranges.map { value in
+            let range = value.rangeValue
+            let location = min(range.location, maxLength)
+            let length = min(range.length, maxLength - location)
+            return NSValue(range: NSRange(location: location, length: length))
         }
     }
 
@@ -107,72 +151,111 @@ struct MarkdownTextEditor: NSViewRepresentable {
         var parent: MarkdownTextEditor
         weak var textView: NSTextView?
         weak var scrollView: NSScrollView?
+        var lastKnownText: String
         private nonisolated(unsafe) var notificationObservers: [any NSObjectProtocol] = []
-        private var isSyncing = false
+        private var isApplyingRemoteScroll = false
+        private var remoteScrollResetTask: Task<Void, Never>?
+        private var lastAppliedScrollSequence: Int?
+        private var lastReportedScrollPercent: Double = -1
 
         init(_ parent: MarkdownTextEditor) {
             self.parent = parent
+            lastKnownText = parent.text
             super.init()
             registerFormatNotifications()
         }
 
-        deinit {
+        @MainActor func cleanup() {
+            remoteScrollResetTask?.cancel()
             notificationObservers.forEach { NotificationCenter.default.removeObserver($0) }
+            notificationObservers.removeAll()
+        }
+
+        deinit {
+            remoteScrollResetTask?.cancel()
         }
 
         func setupScrollSync() {
             guard let scrollView = scrollView else { return }
-            // Observe editor scroll to notify preview
+            // `didLiveScroll` alone is enough; avoid duplicate `boundsDidChange` events.
             notificationObservers.append(
                 NotificationCenter.default.addObserver(
-                    forName: NSView.boundsDidChangeNotification,
-                    object: scrollView.contentView,
+                    forName: NSScrollView.didLiveScrollNotification,
+                    object: scrollView,
                     queue: .main
                 ) { [weak self] _ in
                     Task { @MainActor in self?.editorDidScroll() }
                 }
             )
-            // Observe preview scroll to sync editor
-            notificationObservers.append(
-                NotificationCenter.default.addObserver(
-                    forName: .previewDidScroll,
-                    object: parent.commandScope,
-                    queue: .main
-                ) { [weak self] notification in
-                    let percent = notification.userInfo?["percent"] as? Double ?? 0
-                    Task { @MainActor in self?.syncToPreview(percent) }
-                }
-            )
         }
 
         private func editorDidScroll() {
-            guard !isSyncing, let scrollView = scrollView, let textView = textView else { return }
+            guard !isApplyingRemoteScroll, let scrollView = scrollView, let textView = textView else { return }
             let visibleRect = scrollView.contentView.bounds
-            let totalHeight = textView.bounds.height
-            guard totalHeight > 0 else { return }
-            let percent = min(1.0, max(0.0, visibleRect.minY / (totalHeight - visibleRect.height)))
-            isSyncing = true
-            NotificationCenter.default.post(
-                name: .editorDidScroll,
-                object: parent.commandScope,
-                userInfo: ["percent": percent]
-            )
-            DispatchQueue.main.async { [weak self] in self?.isSyncing = false }
+            let totalHeight = documentHeight(for: textView)
+            let scrollableHeight = totalHeight - visibleRect.height
+            guard scrollableHeight > 0 else { return }
+            let percent = min(1.0, max(0.0, visibleRect.minY / scrollableHeight))
+            guard abs(percent - lastReportedScrollPercent) >= ScrollSync.minPercentDelta else { return }
+            lastReportedScrollPercent = percent
+            parent.onScroll(percent)
         }
 
-        private func syncToPreview(_ percent: Double) {
-            guard !isSyncing, let scrollView = scrollView, let textView = textView else { return }
-            let totalHeight = textView.bounds.height
+        func applyScrollCommandIfNeeded(_ command: ScrollSyncCommand) {
+            guard command.source == .preview else { return }
+            guard lastAppliedScrollSequence != command.sequence else { return }
+            lastAppliedScrollSequence = command.sequence
+            AppLog.scroll.debug("EditorView apply remote scroll percent=\(command.percent, privacy: .public) sequence=\(command.sequence, privacy: .public)")
+            applyRemoteScroll(command.percent)
+        }
+
+        private func applyRemoteScroll(_ percent: Double) {
+            guard let scrollView = scrollView, let textView = textView else { return }
+            let clampedPercent = min(1.0, max(0.0, percent))
+            guard abs(clampedPercent - lastReportedScrollPercent) >= ScrollSync.minPercentDelta else { return }
+
+            let totalHeight = documentHeight(for: textView)
             let visibleHeight = scrollView.contentView.bounds.height
-            let targetY = percent * (totalHeight - visibleHeight)
-            isSyncing = true
-            textView.scroll(NSPoint(x: 0, y: targetY))
-            DispatchQueue.main.async { [weak self] in self?.isSyncing = false }
+            let scrollableHeight = max(0, totalHeight - visibleHeight)
+            let targetY = clampedPercent * scrollableHeight
+            isApplyingRemoteScroll = true
+            lastReportedScrollPercent = clampedPercent
+            scrollView.contentView.scroll(to: NSPoint(x: 0, y: targetY))
+            scrollView.reflectScrolledClipView(scrollView.contentView)
+            scheduleRemoteScrollReset()
+        }
+
+        private func documentHeight(for textView: NSTextView) -> CGFloat {
+            let laidOutHeight = max(textView.frame.height, textView.bounds.height)
+            let visibleHeight = scrollView?.contentView.bounds.height ?? 0
+            if laidOutHeight > visibleHeight + 1 {
+                return laidOutHeight
+            }
+
+            guard let layoutManager = textView.layoutManager,
+                  let textContainer = textView.textContainer else {
+                return laidOutHeight
+            }
+
+            // 仅在 AppKit 尚未给出文档高度时强制布局，避免滚动事件反复扫描全文。
+            layoutManager.ensureLayout(for: textContainer)
+            let usedHeight = layoutManager.usedRect(for: textContainer).height + textView.textContainerInset.height * 2
+            return max(laidOutHeight, usedHeight)
+        }
+
+        private func scheduleRemoteScrollReset() {
+            remoteScrollResetTask?.cancel()
+            remoteScrollResetTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(ScrollSync.remoteScrollGuardMs))
+                self?.isApplyingRemoteScroll = false
+            }
         }
 
         func textDidChange(_ notification: Notification) {
             guard let textView = notification.object as? NSTextView else { return }
-            parent.text = textView.string
+            let updatedText = textView.string
+            lastKnownText = updatedText
+            parent.text = updatedText
         }
 
         // MARK: - Format Notification Handling
@@ -218,15 +301,18 @@ struct MarkdownTextEditor: NSViewRepresentable {
 
                 textView.undoManager?.beginUndoGrouping()
                 textView.insertText(wrapped, replacementRange: selectedRange)
-                let newRange = NSRange(location: selectedRange.location + prefix.count, length: selectedText.count)
+                let newRange = NSRange(
+                    location: selectedRange.location + prefix.utf16.count,
+                    length: selectedText.utf16.count
+                )
                 textView.setSelectedRange(newRange)
                 textView.undoManager?.endUndoGrouping()
             } else {
                 textView.undoManager?.beginUndoGrouping()
                 textView.insertText("\(prefix)\(placeholder)\(suffix)", replacementRange: selectedRange)
                 let placeholderRange = NSRange(
-                    location: selectedRange.location + prefix.count,
-                    length: placeholder.count
+                    location: selectedRange.location + prefix.utf16.count,
+                    length: placeholder.utf16.count
                 )
                 textView.setSelectedRange(placeholderRange)
                 textView.undoManager?.endUndoGrouping()

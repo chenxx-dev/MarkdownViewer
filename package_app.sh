@@ -9,34 +9,51 @@
 # See the LICENSE file in the project root for full license text.
 
 
-set -e
+set -euo pipefail
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "$PROJECT_DIR"
 APP_NAME="MarkdownViewer.app"
 APP_DIR="${PROJECT_DIR}/${APP_NAME}"
-CONTENTS_DIR="${APP_DIR}/Contents"
+STAGING_ROOT="${PROJECT_DIR}/.build/package-staging"
+STAGING_APP="${STAGING_ROOT}/${APP_NAME}"
+CONTENTS_DIR="${STAGING_APP}/Contents"
 MACOS_DIR="${CONTENTS_DIR}/MacOS"
 RESOURCES_DIR="${CONTENTS_DIR}/Resources"
 
-rm -rf "${APP_DIR}"
+cleanup() {
+    rm -rf "${STAGING_ROOT}"
+}
+trap cleanup EXIT
 
-echo "🧹 Cleaning SPM build artifacts..."
-swift package clean
+rm -rf "${STAGING_ROOT}"
+mkdir -p "${STAGING_ROOT}"
 
 echo "🔨 Compiling in release mode..."
-if ! swift build -c release --disable-sandbox -j 1; then
-    echo "⚠️  First release build failed. Waiting 2s in case an editor was saving Sources/, then retry once..."
-    sleep 2
-    swift build -c release --disable-sandbox -j 1
+BUILD_ARGS=(-c release --disable-sandbox -j 1)
+SDK_PATH="${MARKDOWNVIEWER_SDK_PATH:-}"
+if [ -z "${SDK_PATH}" ] &&
+   [ "$(xcode-select -p)" = "/Library/Developer/CommandLineTools" ] &&
+   [ -d "/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk" ]; then
+    SDK_PATH="/Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk"
 fi
+if [ -n "${SDK_PATH}" ]; then
+    if [ ! -d "${SDK_PATH}" ]; then
+        echo "❌ SDK not found: ${SDK_PATH}" >&2
+        exit 1
+    fi
+    BUILD_ARGS+=(--sdk "${SDK_PATH}")
+fi
+swift build "${BUILD_ARGS[@]}"
+BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 
 mkdir -p "${MACOS_DIR}"
 mkdir -p "${RESOURCES_DIR}"
 
-cp "${PROJECT_DIR}/.build/release/MarkdownViewer" "${MACOS_DIR}/MarkdownViewer"
+cp "${BIN_DIR}/MarkdownViewer" "${MACOS_DIR}/MarkdownViewer"
 
 cp "${PROJECT_DIR}/Info.plist" "${CONTENTS_DIR}/Info.plist"
+plutil -lint "${CONTENTS_DIR}/Info.plist"
 
 cp "${PROJECT_DIR}/MarkdownViewer.entitlements" "${CONTENTS_DIR}/MarkdownViewer.entitlements"
 
@@ -44,25 +61,16 @@ if [ -f "${PROJECT_DIR}/AppIcon.icns" ]; then
     cp "${PROJECT_DIR}/AppIcon.icns" "${RESOURCES_DIR}/AppIcon.icns"
 fi
 
-BUNDLE_RESOURCES="${PROJECT_DIR}/.build/release/MarkdownViewer_MarkdownViewer.bundle"
+BUNDLE_RESOURCES="${BIN_DIR}/MarkdownViewer_MarkdownViewer.bundle"
 if [ -d "${BUNDLE_RESOURCES}" ]; then
     echo "📦 Copying SPM resource bundle..."
     cp -R "${BUNDLE_RESOURCES}" "${RESOURCES_DIR}/"
-    
-    if [ -d "${RESOURCES_DIR}/MarkdownViewer_MarkdownViewer.bundle/zh-hans.lproj" ]; then
-        mv "${RESOURCES_DIR}/MarkdownViewer_MarkdownViewer.bundle/zh-hans.lproj" "${RESOURCES_DIR}/MarkdownViewer_MarkdownViewer.bundle/zh-Hans.lproj"
-    fi
 else
     echo "⚠️ Warning: Resource bundle not found at ${BUNDLE_RESOURCES}"
 fi
 
 echo "📦 Syncing localizations to root Resources..."
 cp -R "${PROJECT_DIR}/Sources/Resources/"*.lproj "${RESOURCES_DIR}/"
-
-echo "🎨 Updating default.css..."
-if [ -d "${RESOURCES_DIR}/MarkdownViewer_MarkdownViewer.bundle" ]; then
-    cp "${PROJECT_DIR}/Sources/Resources/default.css" "${RESOURCES_DIR}/MarkdownViewer_MarkdownViewer.bundle/default.css"
-fi
 
 echo -n "APPL????" > "${CONTENTS_DIR}/PkgInfo"
 
@@ -76,11 +84,14 @@ CODE_SIGN_IDENTITY="${CODE_SIGN_IDENTITY:--}"
 echo "🔐 Signing app with entitlements..."
 codesign --force --deep --sign "${CODE_SIGN_IDENTITY}" \
     --entitlements "${PROJECT_DIR}/MarkdownViewer.entitlements" \
-    "${APP_DIR}"
+    "${STAGING_APP}"
 
 echo "🔍 Verifying code signature..."
-codesign --verify --deep --strict --verbose=2 "${APP_DIR}"
-codesign -d --entitlements :- "${APP_DIR}" >/dev/null
+codesign --verify --deep --strict --verbose=2 "${STAGING_APP}"
+codesign -d --entitlements - "${STAGING_APP}" >/dev/null
+
+rm -rf "${APP_DIR}"
+mv "${STAGING_APP}" "${APP_DIR}"
 
 echo "✅ Successfully packaged: ${APP_DIR}"
 echo ""

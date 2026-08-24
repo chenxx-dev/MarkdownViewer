@@ -53,7 +53,11 @@ html, body {
     width: 98% !important;
     max-width: none !important;
     margin: 0 auto !important;
-    padding: 40px 1% 80px !important;
+    padding: 16px 1% 80px !important;
+}
+
+.markdown-body > :first-child {
+    margin-top: 0 !important;
 }
 
 /* Headings */
@@ -197,6 +201,33 @@ li > ul > li > ul {
     margin-right: 0.5em;
     transform: scale(1.1);
     accent-color: var(--accent-color);
+}
+
+.task-list-item > p:first-of-type {
+    display: inline;
+    margin: 0;
+}
+
+/* Front Matter */
+.front-matter {
+    margin-bottom: 1.2em;
+    color: var(--text-secondary);
+    font-size: 0.9em;
+}
+
+.front-matter summary {
+    cursor: pointer;
+    user-select: none;
+}
+
+.front-matter pre {
+    margin-top: 0.5em;
+    padding: 12px 16px;
+    overflow-x: auto;
+    border-radius: 6px;
+    background: var(--bg-code);
+    font-size: 0.85em;
+    line-height: 1.5;
 }
 
 /* Horizontal Rules */
