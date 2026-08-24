@@ -81,6 +81,11 @@ final class SecurityRegressionTests: XCTestCase {
         XCTAssertFalse(exportCSS.lowercased().contains("@import"))
         XCTAssertFalse(exportCSS.lowercased().contains("url("))
 
+        let obfuscatedCSS = DocumentExportService.cssForDocumentExport(
+            "@im/**/port 'https://x'; a{background:u/**/rl(https://x)}"
+        )
+        XCTAssertFalse(obfuscatedCSS.lowercased().contains("https://"))
+
         let scriptLiteral = WebPreview.jsStringLiteral("</script><script>alert(1)</script>")
         XCTAssertFalse(scriptLiteral.lowercased().contains("</script>"))
     }

@@ -181,7 +181,12 @@ enum DocumentExportService {
 
     /// 阻止自定义 CSS 突破 style 节点，并禁止导出器同步访问外部资源。
     nonisolated static func cssForDocumentExport(_ css: String) -> String {
-        let withoutImports = css.replacingOccurrences(
+        let withoutComments = css.replacingOccurrences(
+            of: #"/\*[\s\S]*?\*/"#,
+            with: "",
+            options: .regularExpression
+        )
+        let withoutImports = withoutComments.replacingOccurrences(
             of: #"@import\s+[^;]+;"#,
             with: "",
             options: [.regularExpression, .caseInsensitive]
@@ -192,9 +197,9 @@ enum DocumentExportService {
             options: [.regularExpression, .caseInsensitive]
         )
         return withoutURLs.replacingOccurrences(
-            of: #"</style"#,
+            of: "</style",
             with: #"<\/style"#,
-            options: [.regularExpression, .caseInsensitive]
+            options: .caseInsensitive
         )
     }
 
