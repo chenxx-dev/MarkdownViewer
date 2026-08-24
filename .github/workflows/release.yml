@@ -23,7 +23,7 @@ jobs:
       - name: Select Xcode (Swift 6.2)
         uses: maxim-lobanov/setup-xcode@v1
         with:
-          xcode-version: "16.4"
+          xcode-version: "26.3"
 
       - name: Show toolchain
         run: |
