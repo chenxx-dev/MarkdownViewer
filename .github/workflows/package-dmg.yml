@@ -1,0 +1,77 @@
+# Package DMG: release .app → UDZO .dmg；tag v* 时挂到 GitHub Release
+name: Package DMG
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  package-dmg:
+    name: Package DMG (${{ runner.arch }})
+    runs-on: macos-15
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Select Xcode (Swift 6.2)
+        uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: "26.3"
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          swift --version
+
+      - name: Package .app (release + ad-hoc codesign)
+        run: ./package_app.sh
+
+      - name: Create DMG
+        id: dmg
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME:-manual}"
+          DMG_NAME="MarkdownViewer-${VERSION}-macos15-${{ runner.arch }}.dmg"
+          STAGE="$(mktemp -d)"
+
+          ditto MarkdownViewer.app "${STAGE}/MarkdownViewer.app"
+          ln -s /Applications "${STAGE}/Applications"
+
+          # UDZO：压缩只读镜像，拖进 Applications 即可安装
+          hdiutil create \
+            -volname "MarkdownViewer" \
+            -srcfolder "${STAGE}" \
+            -ov \
+            -format UDZO \
+            -imagekey zlib-level=9 \
+            "${DMG_NAME}"
+
+          rm -rf "${STAGE}"
+          shasum -a 256 "${DMG_NAME}" | tee SHA256SUMS-dmg.txt
+          echo "dmg_path=${DMG_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload artifact (always)
+        uses: actions/upload-artifact@v4
+        with:
+          name: MarkdownViewer-dmg-macos15-${{ runner.arch }}
+          path: |
+            ${{ steps.dmg.outputs.dmg_path }}
+            SHA256SUMS-dmg.txt
+
+      - name: Attach DMG to GitHub Release (tag pushes only)
+        if: ${{ github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            ${{ steps.dmg.outputs.dmg_path }}
+            SHA256SUMS-dmg.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
