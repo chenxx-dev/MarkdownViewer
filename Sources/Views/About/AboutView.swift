@@ -13,8 +13,8 @@ import SwiftUI
 struct AboutView: View {
     @State private var showPrivacy = false
 
-    private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.0"
-    private let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+    private let appVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.0.3"
+    private let buildNumber = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "3"
 
     var body: some View {
         VStack(spacing: 24) {
