@@ -1,31 +1,57 @@
-# SPM build artifacts
+# SPM / Swift
 .build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+
+# Xcode / IDE 用户态
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.xccheckout
+.idea/
+.vscode/
+*.swp
+*~
 
 # macOS
 .DS_Store
+.AppleDouble
+.LSOverride
+._*
 
-# Built app bundle
+# 打包产物
 MarkdownViewer.app/
+*.app/
+.package-staging/
 
-# Scratch / test files
+# 本地/代理工具目录（勿入库）
+.spec-workflow/
+.claude/
+.serena/
+.omx/
+.cursor/
+.deepseek/
+.codex/
+
+# 草稿、截图、临时输出
 scratch/
-
-# Logs
+test-results/
 *.log
-
-# Generated / temporary files
 .preview.html
-screenshot_final.png
+*.preview.html
+screenshot*.png
+pr_body.md
+*_keys.txt
 en_keys.txt
 existing_keys.txt
 required_keys.txt
 zh_keys.txt
 
-# Empty stale directories at repo root (real code is in Sources/)
+# 根目录遗留空壳（真实代码在 Sources/）
 /App/
 /Assets.xcassets/
 /Models/
 /Services/
 /Views/
-pr_body.md
-.deepseek/
