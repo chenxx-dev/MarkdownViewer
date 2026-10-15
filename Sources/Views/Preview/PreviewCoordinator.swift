@@ -205,11 +205,11 @@ extension WebPreview {
                 }
             }
         }
-        nonisolated(unsafe) var scrollObserver: (any NSObjectProtocol)?
-        nonisolated(unsafe) var searchUpdateObserver: (any NSObjectProtocol)?
-        nonisolated(unsafe) var searchNavigateObserver: (any NSObjectProtocol)?
-        nonisolated(unsafe) var exportObserver: (any NSObjectProtocol)?
-        nonisolated(unsafe) var docxExportObserver: (any NSObjectProtocol)?
+        var scrollObserver: (any NSObjectProtocol)?
+        var searchUpdateObserver: (any NSObjectProtocol)?
+        var searchNavigateObserver: (any NSObjectProtocol)?
+        var exportObserver: (any NSObjectProtocol)?
+        var docxExportObserver: (any NSObjectProtocol)?
 
         init(commandScope: WindowCommandScope, viewModel: DocumentViewModel) {
             self.commandScope = commandScope
@@ -517,21 +517,6 @@ extension WebPreview {
             remoteScrollResetTask?.cancel()
             scrollApplyTask?.cancel()
             previewUpdateTask?.cancel()
-            if let observer = scrollObserver {
-                NotificationCenter.default.removeObserver(observer)
-            }
-            if let observer = searchUpdateObserver {
-                NotificationCenter.default.removeObserver(observer)
-            }
-            if let observer = searchNavigateObserver {
-                NotificationCenter.default.removeObserver(observer)
-            }
-            if let observer = exportObserver {
-                NotificationCenter.default.removeObserver(observer)
-            }
-            if let observer = docxExportObserver {
-                NotificationCenter.default.removeObserver(observer)
-            }
         }
 
         func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
