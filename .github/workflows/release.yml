@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   release-macos:
-    name: Package macOS app (${{ runner.arch }})
+    name: Package macOS app (macOS 15)
     runs-on: macos-15
 
     steps:

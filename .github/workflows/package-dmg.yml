@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   package-dmg:
-    name: Package DMG (${{ runner.arch }})
+    name: Package DMG (macOS 15)
     runs-on: macos-15
 
     steps:
