@@ -24,7 +24,7 @@ struct PreviewView: View {
     @AppStorage("editorFontSize") private var editorFontSize: Double = 15.0
     @AppStorage("editorFontFamily") private var editorFontFamily: String = "SF Pro"
     @AppStorage("editorLineHeight") private var editorLineHeight: Double = 1.6
-    @AppStorage("previewTheme") private var previewTheme: String = "light"
+    @AppStorage("previewTheme") private var previewTheme: String = "emerald"
     @AppStorage("allowRemoteImages") private var allowRemoteImages = false
 
     var body: some View {
@@ -68,8 +68,6 @@ struct PreviewView: View {
 // MARK: - WKWebView Wrapper
 
 struct WebPreview: NSViewRepresentable {
-    static let a4PageSize = CGSize(width: 595.28, height: 841.89)
-
     let viewModel: DocumentViewModel
     let html: String
     let css: String
@@ -197,7 +195,7 @@ struct WebPreview: NSViewRepresentable {
             )
         }
 
-        if context.coordinator.scrollObserver == nil {
+        if !context.coordinator.hasRegisteredNotifications {
             context.coordinator.setupNotifications()
         }
 

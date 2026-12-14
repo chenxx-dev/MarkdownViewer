@@ -25,6 +25,7 @@ struct DocumentCommandActions {
     let formatH3: () -> Void
     let formatLink: () -> Void
     let formatImage: () -> Void
+    let printDocument: () -> Void
 }
 
 private struct DocumentCommandActionsKey: FocusedValueKey {
@@ -61,6 +62,14 @@ struct AppCommands: Commands {
                 actions?.saveFileAs()
             }
             .keyboardShortcut("s", modifiers: [.command, .shift])
+            .disabled(actions == nil)
+
+            Divider()
+
+            Button(String(localized: "menu.print", bundle: .appResources)) {
+                actions?.printDocument()
+            }
+            .keyboardShortcut("p", modifiers: .command)
             .disabled(actions == nil)
         }
 

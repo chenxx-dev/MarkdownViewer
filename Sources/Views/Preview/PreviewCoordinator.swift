@@ -10,7 +10,20 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import PDFKit
 import WebKit
+
+private final class PDFPrintDelegate: NSObject, @unchecked Sendable {
+    private let continuation: CheckedContinuation<Bool, Never>
+
+    init(_ continuation: CheckedContinuation<Bool, Never>) {
+        self.continuation = continuation
+    }
+
+    @objc nonisolated func finished(_ operation: NSPrintOperation, success: Bool, context: UnsafeMutableRawPointer?) {
+        continuation.resume(returning: success)
+    }
+}
 
 extension WebPreview {
     // MARK: - Coordinator
@@ -46,6 +59,7 @@ extension WebPreview {
         private var previewUpdateGeneration = 0
         private var lastAppliedLiveScrollPercent: Double = -1
         private var isExportingPDF = false
+        private var pdfPrintDelegate: PDFPrintDelegate?
         private var isExportingDOCX = false
 
         private struct PendingPreviewUpdate {
@@ -60,7 +74,8 @@ extension WebPreview {
         private enum PDFExportError: LocalizedError {
             case exportInProgress
             case webViewUnavailable
-            case emptyData
+            case preparationFailed
+            case printFailed
 
             var errorDescription: String? {
                 switch self {
@@ -68,8 +83,10 @@ extension WebPreview {
                     return "PDF 导出正在进行，请稍后再试。"
                 case .webViewUnavailable:
                     return "预览视图尚未准备好，无法导出 PDF。"
-                case .emptyData:
-                    return "PDF 生成结果为空。"
+                case .preparationFailed:
+                    return "PDF 排版准备失败，请重试。"
+                case .printFailed:
+                    return "PDF 生成失败，原文件未更改。"
                 }
             }
         }
@@ -205,11 +222,8 @@ extension WebPreview {
                 }
             }
         }
-        var scrollObserver: (any NSObjectProtocol)?
-        var searchUpdateObserver: (any NSObjectProtocol)?
-        var searchNavigateObserver: (any NSObjectProtocol)?
-        var exportObserver: (any NSObjectProtocol)?
-        var docxExportObserver: (any NSObjectProtocol)?
+        private var observers: [any NSObjectProtocol] = []
+        var hasRegisteredNotifications: Bool { !observers.isEmpty }
 
         init(commandScope: WindowCommandScope, viewModel: DocumentViewModel) {
             self.commandScope = commandScope
@@ -236,9 +250,10 @@ extension WebPreview {
         }
 
         func setupNotifications() {
-            guard scrollObserver == nil else { return }
+            guard observers.isEmpty else { return }
 
-            scrollObserver = NotificationCenter.default.addObserver(
+            let center = NotificationCenter.default
+            observers.append(center.addObserver(
                 forName: .executeScrollJS,
                 object: commandScope,
                 queue: .main
@@ -253,9 +268,9 @@ extension WebPreview {
                         )
                     }
                 }
-            }
+            })
 
-            searchUpdateObserver = NotificationCenter.default.addObserver(
+            observers.append(center.addObserver(
                 forName: .didUpdateSearchQuery,
                 object: viewModel,
                 queue: .main
@@ -270,9 +285,9 @@ extension WebPreview {
                         contentWorld: .page
                     )
                 }
-            }
+            })
 
-            searchNavigateObserver = NotificationCenter.default.addObserver(
+            observers.append(center.addObserver(
                 forName: .didNavigateSearchMatch,
                 object: viewModel,
                 queue: .main
@@ -287,38 +302,40 @@ extension WebPreview {
                         contentWorld: .page
                     )
                 }
-            }
+            })
 
-            exportObserver = NotificationCenter.default.addObserver(
+            observers.append(center.addObserver(
                 forName: .exportPDFRequest,
                 object: commandScope,
                 queue: .main
             ) { [weak self] notification in
                 guard let userInfo = notification.userInfo,
-                      let url = userInfo["url"] as? URL,
-                      let margin = userInfo["margin"] as? Double else { return }
-                let includeTOC = userInfo["includeTOC"] as? Bool ?? false
+                      let url = userInfo["url"] as? URL else { return }
+
+                let options = (userInfo["options"] as? PDFExportOptions) ?? PDFExportOptions()
 
                 Task { @MainActor in
-                    guard let self = self else { return }
+                    guard let self else { return }
                     do {
-                        try await self.exportPDF(to: url, margin: margin, includeTOC: includeTOC)
-                        NotificationCenter.default.post(
-                            name: .exportDidFinish,
-                            object: self.commandScope,
-                            userInfo: ["success": true, "url": url]
-                        )
+                        try await self.exportPDF(to: url, options: options)
+                        self.postExportResult(success: true, url: url)
                     } catch {
-                        NotificationCenter.default.post(
-                            name: .exportDidFinish,
-                            object: self.commandScope,
-                            userInfo: ["success": false, "error": error.localizedDescription]
-                        )
+                        self.postExportResult(success: false, error: error)
                     }
                 }
-            }
+            })
 
-            docxExportObserver = NotificationCenter.default.addObserver(
+            observers.append(center.addObserver(
+                forName: .printDocumentRequest,
+                object: commandScope,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor in
+                    self?.printDocument()
+                }
+            })
+
+            observers.append(center.addObserver(
                 forName: .exportDOCXRequest,
                 object: commandScope,
                 queue: .main
@@ -338,58 +355,108 @@ extension WebPreview {
                                 applyCSS: applyCSS
                             )
                         )
-                        NotificationCenter.default.post(
-                            name: .exportDidFinish,
-                            object: self.commandScope,
-                            userInfo: ["success": true, "url": url]
-                        )
+                        self.postExportResult(success: true, url: url)
                     } catch {
-                        NotificationCenter.default.post(
-                            name: .exportDidFinish,
-                            object: self.commandScope,
-                            userInfo: ["success": false, "error": error.localizedDescription]
-                        )
+                        self.postExportResult(success: false, error: error)
                     }
                 }
+            })
+        }
+
+        private func postExportResult(success: Bool, url: URL? = nil, error: (any Error)? = nil) {
+            var userInfo: [String: Any] = ["success": success]
+            if let url { userInfo["url"] = url }
+            if let error {
+                if let nsError = error as NSError?, let jsMsg = nsError.userInfo["WKJavaScriptExceptionMessage"] as? String {
+                    userInfo["error"] = "\(error.localizedDescription) (\(jsMsg))"
+                } else {
+                    userInfo["error"] = error.localizedDescription
+                }
             }
+            NotificationCenter.default.post(name: .exportDidFinish, object: commandScope, userInfo: userInfo)
         }
 
         @MainActor
-        private func exportPDF(to url: URL, margin: Double, includeTOC: Bool) async throws {
+        private func exportPDF(to url: URL, options: PDFExportOptions) async throws {
             guard !isExportingPDF else { throw PDFExportError.exportInProgress }
-            guard let webView else { throw PDFExportError.webViewUnavailable }
+            guard let webView, let window = webView.window else { throw PDFExportError.webViewUnavailable }
 
             isExportingPDF = true
             defer { isExportingPDF = false }
 
             do {
                 let tocTitle = String(localized: "outline.title", bundle: .appResources)
-                let tocHTML = includeTOC
+                let tocHTML = options.includeTOC
                     ? WebPreview.buildExportTOCHTML(
                         headings: viewModel?.headings ?? [],
-                        fallbackHTML: viewModel?.renderedHTML ?? "",
                         tocTitle: tocTitle
                     )
                     : ""
 
-                _ = try await webView.evaluateJavaScript(
-                    WebPreview.jsPreparePDFExport(margin: margin, tocInnerHTML: tocHTML, tocTitle: tocTitle)
+                let prepared = try await webView.evaluateJavaScript(
+                    WebPreview.jsPreparePDFExport(options: options, tocInnerHTML: tocHTML)
                 )
+                guard prepared as? Bool == true else { throw PDFExportError.preparationFailed }
                 try await WebPreview.waitForExportLayout(in: webView)
 
-                let pageCount = try await WebPreview.pdfPageCount(for: webView, margin: margin)
-                let pdfData = try await createPaginatedPDFData(from: webView, pageCount: pageCount, margin: margin)
-                guard !pdfData.isEmpty else { throw PDFExportError.emptyData }
+                let temporaryURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("markdownviewer-\(UUID().uuidString).pdf")
+                defer { try? FileManager.default.removeItem(at: temporaryURL) }
 
-                try await Task.detached(priority: .userInitiated) {
-                    try pdfData.write(to: url, options: .atomic)
-                }.value
+                // 优先使用 WebKit 原生矢量打印管线生成真正的无损分页 PDF
+                let printInfo = (NSPrintInfo.shared.copy() as? NSPrintInfo) ?? NSPrintInfo()
+                printInfo.paperSize = options.paperSize.sizePoints
+                printInfo.orientation = options.orientation == .landscape ? .landscape : .portrait
+                printInfo.topMargin = options.margin
+                printInfo.bottomMargin = options.margin
+                printInfo.leftMargin = options.margin
+                printInfo.rightMargin = options.margin
+                printInfo.isHorizontallyCentered = true
+                printInfo.isVerticallyCentered = false
+                printInfo.horizontalPagination = .fit
+                printInfo.verticalPagination = .automatic
+                printInfo.jobDisposition = .save
+                printInfo.dictionary()[NSPrintInfo.AttributeKey.jobSavingURL] = temporaryURL
 
+                let printOperation = webView.printOperation(with: printInfo)
+                printOperation.showsPrintPanel = false
+                printOperation.showsProgressPanel = false
+
+                printOperation.canSpawnSeparateThread = true
+                let printSuccess: Bool = await withCheckedContinuation { continuation in
+                    let delegate = PDFPrintDelegate(continuation)
+                    pdfPrintDelegate = delegate
+                    printOperation.runModal(for: window, delegate: delegate,
+                        didRun: #selector(PDFPrintDelegate.finished(_:success:context:)), contextInfo: nil)
+                }
+                pdfPrintDelegate = nil
                 _ = try? await webView.evaluateJavaScript(WebPreview.jsCleanupPDFExport())
+
+                guard printSuccess else { throw PDFExportError.printFailed }
+                try await Task.detached(priority: .userInitiated) {
+                    guard let document = PDFDocument(url: temporaryURL), document.pageCount > 0 else {
+                        throw PDFExportError.printFailed
+                    }
+                    let data = try Data(contentsOf: temporaryURL, options: .mappedIfSafe)
+                    guard !data.isEmpty else { throw PDFExportError.printFailed }
+                    try data.write(to: url, options: .atomic)
+                }.value
             } catch {
                 _ = try? await webView.evaluateJavaScript(WebPreview.jsCleanupPDFExport())
                 throw error
             }
+        }
+
+        @MainActor
+        func printDocument() {
+            guard let webView, let window = webView.window else { return }
+            let printInfo = NSPrintInfo.shared.copy() as! NSPrintInfo
+            printInfo.isHorizontallyCentered = true
+            printInfo.isVerticallyCentered = false
+            let printOperation = webView.printOperation(with: printInfo)
+            printOperation.showsPrintPanel = true
+            printOperation.showsProgressPanel = true
+            printOperation.runModal(for: window, delegate: nil, didRun: nil, contextInfo: nil)
         }
 
         @MainActor
@@ -427,51 +494,6 @@ extension WebPreview {
             )
         }
 
-        @MainActor
-        private func createPDFData(from webView: WKWebView, configuration: WKPDFConfiguration) async throws -> Data {
-            try await withCheckedThrowingContinuation { continuation in
-                webView.createPDF(configuration: configuration) { result in
-                    continuation.resume(with: result)
-                }
-            }
-        }
-
-        @MainActor
-        private func createPaginatedPDFData(from webView: WKWebView, pageCount: Int, margin: Double) async throws -> Data {
-            let outputData = NSMutableData()
-            var mediaBox = CGRect(origin: .zero, size: WebPreview.a4PageSize)
-            guard let consumer = CGDataConsumer(data: outputData as CFMutableData),
-                  let context = CGContext(consumer: consumer, mediaBox: &mediaBox, nil) else {
-                throw PDFExportError.emptyData
-            }
-
-            for pageIndex in 0..<pageCount {
-                let configuration = WebPreview.pdfConfiguration(pageIndex: pageIndex, margin: margin)
-                let pageData = try await createPDFData(from: webView, configuration: configuration)
-                guard let provider = CGDataProvider(data: pageData as CFData),
-                      let document = CGPDFDocument(provider),
-                      let page = document.page(at: 1) else {
-                    throw PDFExportError.emptyData
-                }
-
-                context.beginPDFPage(nil)
-                context.setFillColor(NSColor.white.cgColor)
-                context.fill(mediaBox)
-                context.saveGState()
-                context.translateBy(x: margin, y: margin)
-                context.drawPDFPage(page)
-                context.restoreGState()
-                context.endPDFPage()
-            }
-
-            context.closePDF()
-            let data = outputData as Data
-            guard !data.isEmpty else {
-                throw PDFExportError.emptyData
-            }
-            return data
-        }
-
         func applyScrollCommandIfNeeded(_ command: ScrollSyncCommand, in webView: WKWebView) {
             guard command.source == .editor else { return }
             guard lastAppliedScrollSequence != command.sequence else { return }
@@ -491,26 +513,8 @@ extension WebPreview {
             remoteScrollResetTask?.cancel()
             scrollApplyTask?.cancel()
             previewUpdateTask?.cancel()
-            if let observer = scrollObserver {
-                NotificationCenter.default.removeObserver(observer)
-                scrollObserver = nil
-            }
-            if let observer = searchUpdateObserver {
-                NotificationCenter.default.removeObserver(observer)
-                searchUpdateObserver = nil
-            }
-            if let observer = searchNavigateObserver {
-                NotificationCenter.default.removeObserver(observer)
-                searchNavigateObserver = nil
-            }
-            if let observer = exportObserver {
-                NotificationCenter.default.removeObserver(observer)
-                exportObserver = nil
-            }
-            if let observer = docxExportObserver {
-                NotificationCenter.default.removeObserver(observer)
-                docxExportObserver = nil
-            }
+            observers.forEach { NotificationCenter.default.removeObserver($0) }
+            observers.removeAll()
         }
 
         deinit {

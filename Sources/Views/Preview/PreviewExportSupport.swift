@@ -7,9 +7,92 @@
 // * Licensed under the MIT License.
 // * See the LICENSE file in the project root for full license text.
 
+import AppKit
 import CoreGraphics
 import Foundation
 import WebKit
+
+// MARK: - PDF Export Options
+
+public struct PDFExportOptions: Sendable {
+    public enum PaperSize: String, CaseIterable, Sendable {
+        case a4 = "a4"
+        case letter = "letter"
+        case a5 = "a5"
+
+        public var localizedName: String {
+            switch self {
+            case .a4: return String(localized: "export.paper.a4", bundle: .appResources)
+            case .letter: return String(localized: "export.paper.letter", bundle: .appResources)
+            case .a5: return String(localized: "export.paper.a5", bundle: .appResources)
+            }
+        }
+
+        public var displayNameZh: String { localizedName }
+
+        public var sizePoints: CGSize {
+            switch self {
+            case .a4: return CGSize(width: 595.28, height: 841.89)
+            case .letter: return CGSize(width: 612.0, height: 792.0)
+            case .a5: return CGSize(width: 419.53, height: 595.28)
+            }
+        }
+
+        public var cssSizeName: String {
+            switch self {
+            case .a4: return "A4"
+            case .letter: return "letter"
+            case .a5: return "A5"
+            }
+        }
+    }
+
+    public enum Orientation: String, CaseIterable, Sendable {
+        case portrait = "portrait"
+        case landscape = "landscape"
+
+        public var localizedName: String {
+            switch self {
+            case .portrait: return String(localized: "export.orientation.portrait", bundle: .appResources)
+            case .landscape: return String(localized: "export.orientation.landscape", bundle: .appResources)
+            }
+        }
+
+        public var displayNameZh: String { localizedName }
+    }
+
+    public var paperSize: PaperSize = .a4
+    public var orientation: Orientation = .portrait
+    public var margin: Double = 36.0 // points (约 12.7mm)
+    public var includeTOC: Bool = true
+    public var headerText: String = ""
+    public var footerText: String = ""
+    public var enableWatermark: Bool = false
+    public var watermarkText: String = ""
+    public var watermarkOpacity: Double = 0.12
+
+    public init(
+        paperSize: PaperSize = .a4,
+        orientation: Orientation = .portrait,
+        margin: Double = 36.0,
+        includeTOC: Bool = true,
+        headerText: String = "",
+        footerText: String = "",
+        enableWatermark: Bool = false,
+        watermarkText: String = "",
+        watermarkOpacity: Double = 0.12
+    ) {
+        self.paperSize = paperSize
+        self.orientation = orientation
+        self.margin = margin
+        self.includeTOC = includeTOC
+        self.headerText = headerText
+        self.footerText = footerText
+        self.enableWatermark = enableWatermark
+        self.watermarkText = watermarkText
+        self.watermarkOpacity = watermarkOpacity
+    }
+}
 
 extension WebPreview {
     // MARK: - Export Support
@@ -47,88 +130,106 @@ extension WebPreview {
         return html
     }
 
-    static func buildExportTOCHTML(headings: [MarkdownParser.Heading], fallbackHTML: String, tocTitle: String) -> String {
-        let headingTOC = buildExportTOCHTML(headings: headings, tocTitle: tocTitle)
-        if !headingTOC.isEmpty { return headingTOC }
-        return buildExportTOCHTML(fromHTML: fallbackHTML, tocTitle: tocTitle)
-    }
-
-    private static func buildExportTOCHTML(fromHTML html: String, tocTitle: String) -> String {
-        let pattern = #"<h([1-6])\b([^>]*)>(.*?)</h\1>"#
-        let idPattern = #"id="([^"]+)""#
-        let tagPattern = #"<[^>]+>"#
-        guard let headingRegex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive, .dotMatchesLineSeparators]),
-              let idRegex = try? NSRegularExpression(pattern: idPattern, options: [.caseInsensitive]),
-              let tagRegex = try? NSRegularExpression(pattern: tagPattern, options: [.caseInsensitive]) else {
-            return ""
-        }
-
-        let range = NSRange(html.startIndex..., in: html)
-        let matches = headingRegex.matches(in: html, range: range)
-        guard !matches.isEmpty else { return "" }
-
-        var result = "<h2>\(htmlEscape(tocTitle))</h2><ul>"
-        for (index, match) in matches.enumerated() {
-            guard let levelRange = Range(match.range(at: 1), in: html),
-                  let attributesRange = Range(match.range(at: 2), in: html),
-                  let innerRange = Range(match.range(at: 3), in: html) else { continue }
-
-            let level = Int(html[levelRange]) ?? 1
-            let attributes = String(html[attributesRange])
-            let idMatch = idRegex.firstMatch(in: attributes, range: NSRange(attributes.startIndex..., in: attributes))
-            let anchorID: String
-            if let idMatch, let idRange = Range(idMatch.range(at: 1), in: attributes) {
-                anchorID = String(attributes[idRange])
-            } else {
-                anchorID = "export-heading-\(index)"
-            }
-
-            let rawInner = String(html[innerRange])
-            let plainRange = NSRange(rawInner.startIndex..., in: rawInner)
-            let plainText = tagRegex.stringByReplacingMatches(in: rawInner, range: plainRange, withTemplate: "")
-            let indent = max(0, level - 1) * 16
-            result += exportTOCLink(anchorID: anchorID, text: htmlDecoded(plainText), indent: indent)
-        }
-        result += "</ul>"
-        return result
-    }
-
-    private static func htmlDecoded(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "&lt;", with: "<")
-            .replacingOccurrences(of: "&gt;", with: ">")
-            .replacingOccurrences(of: "&quot;", with: "\"")
-            .replacingOccurrences(of: "&#39;", with: "'")
-            .replacingOccurrences(of: "&amp;", with: "&")
-    }
-
-    static func jsPreparePDFExport(margin: Double, tocInnerHTML: String, tocTitle: String) -> String {
+    /// 注入针对专业 PDF 导出与打印的高级样式（包括防截断规则、纸张规格、水印与目录）。
+    static func jsPreparePDFExport(options: PDFExportOptions, tocInnerHTML: String) -> String {
         let tocLiteral = tocInnerHTML.isEmpty ? "null" : "'\(jsStringLiteral(tocInnerHTML))'"
-        let tocTitleLiteral = "'\(jsStringLiteral(tocTitle))'"
-        let pageWidth = a4PageSize.width
-        let contentWidth = max(1, pageWidth - margin * 2)
+        let headerTextLiteral = "'\(jsStringLiteral(options.headerText))'"
+        let footerTextLiteral = "'\(jsStringLiteral(options.footerText))'"
+        let watermarkTextLiteral = "'\(jsStringLiteral(options.watermarkText))'"
+        let enableWatermark = options.enableWatermark && !options.watermarkText.isEmpty
+        let watermarkOpacity = options.watermarkOpacity
+        let margin = options.margin
+        let paperSizeCSS = options.paperSize.cssSizeName
+        let orientationCSS = options.orientation.rawValue
+
         return """
         (function() {
+          try {
             document.getElementById('pdf-export-style')?.remove();
             document.getElementById('pdf-export-toc')?.remove();
-            document.getElementById('pdf-margin-style')?.remove();
+            document.getElementById('pdf-export-header')?.remove();
+            document.getElementById('pdf-export-footer')?.remove();
+            document.getElementById('pdf-export-watermark')?.remove();
 
             const style = document.createElement('style');
             style.id = 'pdf-export-style';
-            style.textContent = 'html.pdf-exporting, html.pdf-exporting body { width: \(pageWidth)px !important; min-width: \(pageWidth)px !important; height: auto !important; margin: 0 !important; padding: 0 !important; overflow: visible !important; background: #ffffff !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; } \
-                html.pdf-exporting #content, html.pdf-exporting .markdown-body { box-sizing: border-box !important; width: \(pageWidth)px !important; max-width: \(pageWidth)px !important; min-height: 100vh !important; margin: 0 !important; padding: \(margin)px !important; } \
-                html.pdf-exporting #content > * { max-width: \(contentWidth)px !important; } \
-                @media print { \
-                @page { size: A4; margin: \(margin)pt; } \
-                html, body { height: auto !important; overflow: visible !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; } \
-                #content, .markdown-body { max-width: none !important; width: auto !important; margin: 0 !important; padding: 0 !important; } \
-                pre, blockquote, table, figure, img, .mermaid, .math-display, mjx-container { break-inside: avoid-page; page-break-inside: avoid; } \
-                h1, h2, h3, h4, h5, h6 { break-after: avoid-page; page-break-after: avoid; } \
-                .export-toc { break-after: page; page-break-after: always; margin-bottom: 2em; } \
-                .export-toc ul { list-style: none; padding-left: 0; margin: 0; } \
-                .export-toc li { line-height: 1.6; } \
-                .export-toc a { color: inherit; text-decoration: none; } \
-            }';
+            style.textContent = `
+                @media print {
+                    @page {
+                        size: \(paperSizeCSS) \(orientationCSS);
+                        margin: \(margin)pt;
+                    }
+                    html, body {
+                        width: 100% !important;
+                        height: auto !important;
+                        margin: 0 !important;
+                        padding: 0 !important;
+                        background: #ffffff !important;
+                        color: #1e293b !important;
+                        -webkit-print-color-adjust: exact !important;
+                        print-color-adjust: exact !important;
+                    }
+                    #content, .markdown-body {
+                        box-sizing: border-box !important;
+                        width: 100% !important;
+                        max-width: none !important;
+                        margin: 0 !important;
+                        padding: 0 !important;
+                    }
+                    /* 防截断保护 */
+                    pre, blockquote, table, figure, img, .mermaid, .math-display, mjx-container, .katex-display, .katex-display-block {
+                        break-inside: avoid !important;
+                        page-break-inside: avoid !important;
+                    }
+                    h1, h2, h3, h4, h5, h6 {
+                        break-after: avoid !important;
+                        page-break-after: avoid !important;
+                    }
+                    table thead {
+                        display: table-header-group !important;
+                    }
+                    table tr {
+                        break-inside: avoid !important;
+                        page-break-inside: avoid !important;
+                    }
+                    .export-toc {
+                        break-after: page !important;
+                        page-break-after: always !important;
+                        margin-bottom: 2.5em !important;
+                        padding: 1.5em !important;
+                        background: #f8fafc !important;
+                        border-radius: 8px !important;
+                        border: 1px solid #e2e8f0 !important;
+                    }
+                    .export-toc h2 {
+                        margin-top: 0 !important;
+                        padding-bottom: 0.4em !important;
+                        border-bottom: 1.5px solid #cbd5e1 !important;
+                    }
+                    .export-toc ul {
+                        list-style: none !important;
+                        padding-left: 0 !important;
+                        margin: 0 !important;
+                    }
+                    .export-toc li {
+                        line-height: 1.8 !important;
+                        margin-bottom: 0.2em !important;
+                    }
+                    .export-toc a {
+                        color: #1e293b !important;
+                        text-decoration: none !important;
+                    }
+                    .pdf-page-break-indicator {
+                        page-break-after: always !important;
+                        break-after: page !important;
+                        height: 0 !important;
+                        margin: 0 !important;
+                        padding: 0 !important;
+                        border: none !important;
+                        visibility: hidden !important;
+                    }
+                }
+            `;
             document.head.appendChild(style);
             document.documentElement.classList.add('pdf-exporting');
 
@@ -137,119 +238,106 @@ extension WebPreview {
                     return ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[ch];
                 });
             };
-            const buildTOCFromDOM = function(container) {
-                const headings = Array.from(container.querySelectorAll('h1, h2, h3, h4, h5, h6'))
-                    .filter(function(heading) { return heading.textContent.trim().length > 0; });
-                if (headings.length === 0) return '';
-                let html = '<h2>' + escapeHTML(\(tocTitleLiteral)) + '</h2><ul>';
-                headings.forEach(function(heading, index) {
-                    if (!heading.id) heading.id = 'export-heading-' + index;
-                    const level = Math.max(1, Math.min(6, Number(heading.tagName.substring(1)) || 1));
-                    const indent = Math.max(0, level - 1) * 16;
-                    html += '<li style="padding-left:' + indent + 'px"><a href="#' + escapeHTML(heading.id) + '">' + escapeHTML(heading.textContent.trim()) + '</a></li>';
-                });
-                html += '</ul>';
-                return html;
-            };
-            let tocHTML = \(tocLiteral);
-            if (tocHTML) {
-                const container = document.getElementById('content');
-                if (container) {
+
+            const container = document.getElementById('content');
+            if (container) {
+                // 1. 注入目录 (TOC)
+                let tocHTML = \(tocLiteral);
+                if (tocHTML) {
                     const nav = document.createElement('nav');
                     nav.id = 'pdf-export-toc';
                     nav.className = 'export-toc';
                     nav.innerHTML = tocHTML;
                     container.prepend(nav);
                 }
-            } else {
-                const container = document.getElementById('content');
-                const generatedTOC = container ? buildTOCFromDOM(container) : '';
-                if (generatedTOC) {
-                    const nav = document.createElement('nav');
-                    nav.id = 'pdf-export-toc';
-                    nav.className = 'export-toc';
-                    nav.innerHTML = generatedTOC;
-                    container.prepend(nav);
+
+                // 2. 注入页眉条 (Header)
+                const headerText = \(headerTextLiteral);
+                if (headerText && headerText.trim().length > 0) {
+                    const headerEl = document.createElement('div');
+                    headerEl.id = 'pdf-export-header';
+                    headerEl.style.cssText = 'padding-bottom: 10px; margin-bottom: 24px; border-bottom: 1px solid #cbd5e1; font-size: 11px; color: #64748b; font-family: system-ui, sans-serif; display: flex; justify-content: space-between; align-items: center;';
+                    headerEl.innerHTML = '<span>' + escapeHTML(headerText.trim()) + '</span><span>MarkdownViewer 墨阅</span>';
+                    container.prepend(headerEl);
+                }
+
+                // 3. 注入页脚条 (Footer)
+                const footerText = \(footerTextLiteral);
+                if (footerText && footerText.trim().length > 0) {
+                    const footerEl = document.createElement('div');
+                    footerEl.id = 'pdf-export-footer';
+                    footerEl.style.cssText = 'padding-top: 14px; margin-top: 32px; border-top: 1px solid #e2e8f0; font-size: 11px; color: #94a3b8; font-family: system-ui, sans-serif; text-align: center;';
+                    footerEl.textContent = footerText.trim();
+                    container.appendChild(footerEl);
                 }
             }
-        })();
-        """
+
+            // 4. 注入半透明背景水印 (Watermark)
+            if (\(enableWatermark)) {
+                const wm = document.createElement('div');
+                wm.id = 'pdf-export-watermark';
+                wm.style.cssText = 'position: fixed; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 99999; overflow: hidden; opacity: \(watermarkOpacity);';
+                const wmText = escapeHTML(\(watermarkTextLiteral));
+                wm.innerHTML = '<svg width="100%" height="100%" xmlns="http://www.w3.org/2000/svg"><defs><pattern id="mdviewer-wm-pat" width="280" height="200" patternUnits="userSpaceOnUse" patternTransform="rotate(-30)"><text x="20" y="100" fill="#475569" font-size="20" font-family="system-ui, -apple-system, sans-serif" font-weight="700">' + wmText + '</text></pattern></defs><rect width="100%" height="100%" fill="url(#mdviewer-wm-pat)" /></svg>';
+                document.body.appendChild(wm);
+            }
+            return true;
+        } catch (e) {
+            console.warn('PDF export prep warning:', e);
+            return false;
+        }
+    })();
+    """
     }
 
     static func jsCleanupPDFExport() -> String {
         """
         (function() {
-            document.getElementById('pdf-export-style')?.remove();
-            document.getElementById('pdf-export-toc')?.remove();
-            document.getElementById('pdf-margin-style')?.remove();
-            document.documentElement.classList.remove('pdf-exporting');
+            try {
+                document.getElementById('pdf-export-style')?.remove();
+                document.getElementById('pdf-export-toc')?.remove();
+                document.getElementById('pdf-export-header')?.remove();
+                document.getElementById('pdf-export-footer')?.remove();
+                document.getElementById('pdf-export-watermark')?.remove();
+                document.documentElement.classList.remove('pdf-exporting');
+            } catch (e) {}
         })();
         """
     }
 
-    /// 等待字体、图片、Mermaid 与 MathJax 完成布局后再测量或冻结导出内容。
+    /// 等待字体、图片、Mermaid 与 MathJax 完成布局后再测量或冻结导出内容（带安全超时与非阻塞降级）。
     static func jsWaitForExportReady() -> String {
         """
         (function() {
-            return new Promise(function(resolve, reject) {
-                var settled = false;
+            return new Promise(function(resolve) {
                 var timer = setTimeout(function() {
-                    if (settled) return;
-                    settled = true;
-                    reject(new Error('Preview layout timed out'));
-                }, 10000);
+                    resolve(true);
+                }, 1500);
 
-                function finish(value) {
-                    if (settled) return;
-                    settled = true;
+                function safeFinish() {
                     clearTimeout(timer);
-                    resolve(value);
+                    resolve(true);
                 }
 
-                function fail(error) {
-                    if (settled) return;
-                    settled = true;
-                    clearTimeout(timer);
-                    reject(error instanceof Error ? error : new Error(String(error)));
-                }
+                try {
+                    var waitList = [];
+                    if (window.__mdviewerCodePromise) waitList.push(Promise.resolve(window.__mdviewerCodePromise).catch(function() { return true; }));
+                    if (window.__mdviewerMathPromise) waitList.push(Promise.resolve(window.__mdviewerMathPromise).catch(function() { return true; }));
+                    if (window.__mdviewerMermaidPromise) waitList.push(Promise.resolve(window.__mdviewerMermaidPromise).catch(function() { return true; }));
+                    if (document.fonts && document.fonts.ready) waitList.push(Promise.resolve(document.fonts.ready).catch(function() { return true; }));
+                    Array.from(document.images).forEach(function(image) {
+                        if (!image.complete) waitList.push(new Promise(function(done) {
+                            image.addEventListener('load', done, { once: true });
+                            image.addEventListener('error', done, { once: true });
+                        }));
+                    });
 
-                function imagesReady() {
-                    var images = Array.from(document.images || []);
-                    return Promise.all(images.map(function(img) {
-                        if (img.complete) return Promise.resolve(true);
-                        return new Promise(function(done) {
-                            img.addEventListener('load', function() { done(true); }, { once: true });
-                            img.addEventListener('error', function() { done(false); }, { once: true });
-                        });
-                    }));
+                    Promise.all(waitList).then(function() {
+                        setTimeout(safeFinish, 80);
+                    }).catch(safeFinish);
+                } catch (e) {
+                    safeFinish();
                 }
-
-                function nextFrame() {
-                    return new Promise(function(done) { requestAnimationFrame(function() { done(true); }); });
-                }
-
-                Promise.resolve(window.__mdviewerCodePromise || true)
-                    .then(function() { return Promise.resolve(window.__mdviewerMathPromise || true); })
-                    .then(function(mathReady) {
-                        if (document.querySelector('.math-inline, .math-display') &&
-                            (mathReady !== true || window.__mdviewerMathError)) {
-                            throw new Error(window.__mdviewerMathError || 'MathJax rendering failed');
-                        }
-                        return Promise.resolve(window.__mdviewerMermaidPromise || true);
-                    })
-                    .then(function(mermaidReady) {
-                        if (document.querySelector('.mermaid, pre code.language-mermaid') &&
-                            (mermaidReady !== true || window.__mdviewerMermaidError)) {
-                            throw new Error(window.__mdviewerMermaidError || 'Mermaid rendering failed');
-                        }
-                        return true;
-                    })
-                    .then(function() { return document.fonts ? document.fonts.ready : true; })
-                    .then(imagesReady)
-                    .then(nextFrame)
-                    .then(nextFrame)
-                    .then(function() { finish(true); })
-                    .catch(fail);
             });
         })();
         """
@@ -340,33 +428,6 @@ extension WebPreview {
             return clone.innerHTML;
         })();
         """
-    }
-
-    static func pdfPageCount(for webView: WKWebView, margin: Double) async throws -> Int {
-        let sizeScript = """
-        (function() {
-            const content = document.getElementById('content');
-            if (content) return Math.max(content.scrollHeight, content.offsetHeight);
-            return Math.max(document.body.scrollHeight, document.documentElement.scrollHeight);
-        })();
-        """
-        let contentHeight = try await webView.evaluateJavaScript(sizeScript) as? Double
-        let drawableHeight = max(1, a4PageSize.height - margin * 2)
-        let height = max((contentHeight ?? a4PageSize.height) - margin * 2, drawableHeight)
-        return max(1, Int(ceil(height / drawableHeight)))
-    }
-
-    static func pdfConfiguration(pageIndex: Int, margin: Double) -> WKPDFConfiguration {
-        let drawableWidth = max(1, a4PageSize.width - margin * 2)
-        let drawableHeight = max(1, a4PageSize.height - margin * 2)
-        let config = WKPDFConfiguration()
-        config.rect = CGRect(
-            x: margin,
-            y: margin + CGFloat(pageIndex) * drawableHeight,
-            width: drawableWidth,
-            height: drawableHeight
-        )
-        return config
     }
 
 }

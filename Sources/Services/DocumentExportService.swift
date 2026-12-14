@@ -31,36 +31,22 @@ enum DocumentExportService {
         renderedBodyHTML: String? = nil
     ) async throws {
         let bodyHTML = renderedBodyHTML ?? viewModel.renderedHTML
-        let themeVars = switch UserDefaults.standard.string(forKey: "previewTheme") ?? "light" {
-        case "dark": PreviewThemes.darkVars
-        case "sepia": PreviewThemes.sepiaVars
-        case "ocean": PreviewThemes.oceanVars
-        default: PreviewThemes.lightVars
-        }
-
+        let themeID = UserDefaults.standard.string(forKey: "previewTheme") ?? "emerald"
         let fontFamily = UserDefaults.standard.string(forKey: "editorFontFamily") ?? "SF Pro"
         let fontSize = UserDefaults.standard.double(forKey: "editorFontSize")
-        let editorFontSize = fontSize > 0 ? fontSize : 15.0
         let lineHeight = UserDefaults.standard.double(forKey: "editorLineHeight")
-        let editorLineHeight = lineHeight > 0 ? lineHeight : 1.6
-
-        let fontFamilyCSS = switch fontFamily {
-        case "SF Mono": "ui-monospace, monospace"
-        case "New York": "Georgia, serif"
-        default: "system-ui, -apple-system, sans-serif"
-        }
-
-        var rules = themeVars.map { "\($0.key): \($0.value);" }.joined(separator: " ")
-        rules += " --font-family-base: \(fontFamilyCSS);"
-        rules += " --font-size-base: \(editorFontSize)px;"
-        rules += " --line-height-base: \(editorLineHeight);"
+        let typographyStyle = PreviewThemes.typographyCSS(
+            themeID: themeID,
+            fontFamily: fontFamily,
+            fontSize: fontSize > 0 ? fontSize : 15.0,
+            lineHeight: lineHeight > 0 ? lineHeight : 1.6
+        )
 
         let cssString = options.applyCSS ? cssForDocumentExport(viewModel.previewCSS) : ""
         let tocTitle = String(localized: "outline.title", bundle: .appResources)
         let tocHTML = options.includeTOC
             ? WebPreview.buildExportTOCHTML(
                 headings: viewModel.headings,
-                fallbackHTML: bodyHTML,
                 tocTitle: tocTitle
             )
             : ""
@@ -73,13 +59,8 @@ enum DocumentExportService {
             <meta charset="utf-8">
             <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';">
             <style>
-            :root { \(rules) }
+            \(typographyStyle)
             body {
-                font-family: var(--font-family-base) !important;
-                font-size: var(--font-size-base) !important;
-                line-height: var(--line-height-base) !important;
-                color: var(--text-primary) !important;
-                background-color: var(--bg-primary) !important;
                 padding: 2em;
                 max-width: 800px;
                 margin: 0 auto;
@@ -205,14 +186,11 @@ enum DocumentExportService {
 
     enum ExportError: LocalizedError {
         case invalidHTML
-        case unsupportedFormat
         case conversionFailed(String)
 
         var errorDescription: String? {
             switch self {
             case .invalidHTML:
-                return String(localized: "export.failed", bundle: .appResources)
-            case .unsupportedFormat:
                 return String(localized: "export.failed", bundle: .appResources)
             case .conversionFailed(let detail):
                 return String(localized: "export.failed", bundle: .appResources) + ": " + detail

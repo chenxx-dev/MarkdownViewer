@@ -64,4 +64,5 @@ extension Notification.Name {
     static let exportPDFRequest = Notification.Name("exportPDFRequest")
     static let exportDOCXRequest = Notification.Name("exportDOCXRequest")
     static let exportDidFinish = Notification.Name("exportDidFinish")
+    static let printDocumentRequest = Notification.Name("printDocumentRequest")
 }

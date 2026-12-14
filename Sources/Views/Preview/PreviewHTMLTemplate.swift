@@ -568,7 +568,8 @@ extension WebPreview {
     }
 
     func applyPreviewAppearance(to webView: WKWebView) {
-        if previewTheme == "dark" || previewTheme == "ocean" {
+        let themeDef = PreviewThemes.theme(for: previewTheme)
+        if themeDef.isDark {
             webView.appearance = NSAppearance(named: .darkAqua)
         } else {
             webView.appearance = NSAppearance(named: .aqua)
@@ -577,35 +578,12 @@ extension WebPreview {
 
     /// 当前预览主题、字体与行高对应的纯 CSS。
     func previewThemeCSS() -> String {
-        let vars: [String: String]
-        switch previewTheme {
-        case "dark": vars = PreviewThemes.darkVars
-        case "sepia": vars = PreviewThemes.sepiaVars
-        case "ocean": vars = PreviewThemes.oceanVars
-        default: vars = PreviewThemes.lightVars
-        }
-
-        let fontFamilyCSS = switch editorFontFamily {
-        case "SF Mono": "ui-monospace, monospace"
-        case "New York": "Georgia, serif"
-        default: "system-ui, -apple-system, sans-serif"
-        }
-
-        var rules = vars.map { "\($0.key): \($0.value);" }.joined(separator: " ")
-        rules += " --font-family-base: \(fontFamilyCSS);"
-        rules += " --font-size-base: \(editorFontSize)px;"
-        rules += " --line-height-base: \(editorLineHeight);"
-
-        return """
-        :root { \(rules) }
-        body {
-            font-family: var(--font-family-base) !important;
-            font-size: var(--font-size-base) !important;
-            line-height: var(--line-height-base) !important;
-            color: var(--text-primary) !important;
-            background-color: var(--bg-primary) !important;
-        }
-        """
+        PreviewThemes.typographyCSS(
+            themeID: previewTheme,
+            fontFamily: editorFontFamily,
+            fontSize: editorFontSize,
+            lineHeight: editorLineHeight
+        )
     }
 
     /// 首次导航时创建可原位更新的主题样式节点。

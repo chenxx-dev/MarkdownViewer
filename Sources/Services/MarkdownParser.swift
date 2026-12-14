@@ -38,7 +38,8 @@ nonisolated final class MarkdownParser: Sendable {
     /// 解析完整 Markdown 文本。
     func parse(_ markdown: String) -> ParseResult {
         let frontMatter = extractFrontMatter(from: markdown)
-        let math = MathPreprocessor.process(frontMatter.markdown)
+        let normalizedMarkdown = normalizePageBreaks(in: frontMatter.markdown)
+        let math = MathPreprocessor.process(normalizedMarkdown)
         let document = Document(
             parsing: math.markdown,
             options: [.disableSmartOpts, .disableSourcePosOpts]
@@ -56,6 +57,66 @@ nonisolated final class MarkdownParser: Sendable {
             lineCount: lineCount,
             headings: renderer.headings
         )
+    }
+
+    // MARK: - Page Break Normalization
+
+    /// 统一将常见的分页符标记（---page-break---、[pagebreak]、\newpage、<!-- pagebreak -->）
+    /// 转换为标准的 HTML 注释块，供 HTMLRenderer 渲染为实体分页元素。
+    /// 具有代码围栏感知（Code Fence Aware）能力，绝不改写代码块内的文本。
+    private func normalizePageBreaks(in markdown: String) -> String {
+        let lines = markdown.components(separatedBy: "\n")
+        var output: [String] = []
+        output.reserveCapacity(lines.count)
+
+        var activeFenceChar: Character?
+        var activeFenceCount = 0
+
+        let pageBreakPattern = #"^(?:\s*---\s*page-?break\s*---|\s*\[pagebreak\]|\s*\\newpage)\s*$"#
+        guard let regex = try? NSRegularExpression(pattern: pageBreakPattern, options: [.caseInsensitive]) else {
+            return markdown
+        }
+
+        for line in lines {
+            let trimmedLeading = line.drop(while: { $0 == " " })
+            let leadingSpaceCount = line.count - trimmedLeading.count
+
+            if leadingSpaceCount <= 3, let firstChar = trimmedLeading.first, firstChar == "`" || firstChar == "~" {
+                let markerCount = trimmedLeading.prefix(while: { $0 == firstChar }).count
+                if markerCount >= 3 {
+                    if let currentFence = activeFenceChar {
+                        if firstChar == currentFence && markerCount >= activeFenceCount {
+                            let rest = trimmedLeading.dropFirst(markerCount).trimmingCharacters(in: .whitespaces)
+                            if rest.isEmpty {
+                                activeFenceChar = nil
+                                activeFenceCount = 0
+                            }
+                        }
+                    } else {
+                        let rest = trimmedLeading.dropFirst(markerCount).trimmingCharacters(in: .whitespaces)
+                        if firstChar == "~" || !rest.contains("`") {
+                            activeFenceChar = firstChar
+                            activeFenceCount = markerCount
+                        }
+                    }
+                    output.append(line)
+                    continue
+                }
+            }
+
+            if activeFenceChar != nil {
+                output.append(line)
+            } else {
+                let range = NSRange(line.startIndex..., in: line)
+                if regex.firstMatch(in: line, range: range) != nil {
+                    output.append("<!-- pagebreak -->")
+                } else {
+                    output.append(line)
+                }
+            }
+        }
+
+        return output.joined(separator: "\n")
     }
 
     // MARK: - Front Matter
@@ -591,11 +652,23 @@ private extension MarkdownParser {
         }
 
         mutating func visitHTMLBlock(_ html: HTMLBlock) {
-            if let token = mathToken(inGeneratedBlock: html.rawHTML) {
+            let raw = html.rawHTML
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if isPageBreakComment(trimmed) {
+                result += "<div class=\"pdf-page-break-indicator\" data-page-break=\"true\"><span class=\"pdf-page-break-label\">PAGE BREAK</span></div>\n"
+                return
+            }
+            if let token = mathToken(inGeneratedBlock: raw) {
                 result += renderedMath(token)
             } else {
-                result += HTML.escape(restoreMathAsMarkdown(in: html.rawHTML))
+                result += HTML.escape(restoreMathAsMarkdown(in: raw))
             }
+        }
+
+        private func isPageBreakComment(_ text: String) -> Bool {
+            guard text.hasPrefix("<!--") && text.hasSuffix("-->") else { return false }
+            let inner = text.dropFirst(4).dropLast(3).trimmingCharacters(in: .whitespaces)
+            return inner == "pagebreak" || inner == "page-break"
         }
 
         mutating func visitListItem(_ listItem: ListItem) {

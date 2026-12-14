@@ -236,7 +236,8 @@ struct ContentView: View {
             formatH2: { postFormatCommand(.formatH2) },
             formatH3: { postFormatCommand(.formatH3) },
             formatLink: { postFormatCommand(.formatLink) },
-            formatImage: { postFormatCommand(.formatImage) }
+            formatImage: { postFormatCommand(.formatImage) },
+            printDocument: { handlePrint() }
         )
     }
 
@@ -305,13 +306,15 @@ struct ContentView: View {
         }
         .help(String(localized: "export.title", bundle: .appResources))
         .popover(isPresented: $isExportPresented, arrowEdge: .bottom) {
-            ExportPopoverView(commandScope: commandScope) { format, margin, includeTOC, applyCSS in
+            ExportPopoverView(commandScope: commandScope) { format, options, applyCSS in
                 handleExport(
                     format: format,
-                    margin: margin,
-                    includeTOC: includeTOC,
+                    options: options,
                     applyCSS: applyCSS
                 )
+            } onPrint: {
+                isExportPresented = false
+                handlePrint()
             }
         }
     }
@@ -397,7 +400,7 @@ struct ContentView: View {
         viewModel.isSearchPresented = false
     }
 
-    private func handleExport(format: String, margin: Double, includeTOC: Bool, applyCSS: Bool) {
+    private func handleExport(format: String, options: PDFExportOptions, applyCSS: Bool) {
         let savePanel = NSSavePanel()
         if format == "pdf" {
             savePanel.allowedContentTypes = [.pdf]
@@ -414,31 +417,24 @@ struct ContentView: View {
         let window = NSApp.keyWindow ?? NSApp.windows.first
         savePanel.beginSheetModal(for: window ?? NSWindow()) { response in
             if response == .OK, let url = savePanel.url {
-                if format == "pdf" {
-                    NotificationCenter.default.post(
-                        name: .exportPDFRequest,
-                        object: commandScope,
-                        userInfo: [
-                            "url": url,
-                            "margin": margin,
-                            "includeTOC": includeTOC
-                        ]
-                    )
-                } else {
-                    NotificationCenter.default.post(
-                        name: .exportDOCXRequest,
-                        object: commandScope,
-                        userInfo: [
-                            "url": url,
-                            "includeTOC": includeTOC,
-                            "applyCSS": applyCSS
-                        ]
-                    )
-                }
+                NotificationCenter.default.post(
+                    name: format == "pdf" ? .exportPDFRequest : .exportDOCXRequest,
+                    object: commandScope,
+                    userInfo: [
+                        "url": url,
+                        "options": options,
+                        "includeTOC": options.includeTOC,
+                        "applyCSS": applyCSS
+                    ]
+                )
             } else {
                 NotificationCenter.default.post(name: .exportDidFinish, object: commandScope)
             }
         }
+    }
+
+    private func handlePrint() {
+        NotificationCenter.default.post(name: .printDocumentRequest, object: commandScope)
     }
 
     private func handleExportDidFinish(_ notification: Notification) {

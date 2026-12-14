@@ -1,8 +1,19 @@
 import Foundation
+import JavaScriptCore
 import XCTest
 @testable import MarkdownViewer
 
 final class SecurityRegressionTests: XCTestCase {
+    func testPDFPreparationScriptIsValidJavaScript() throws {
+        let context = try XCTUnwrap(JSContext())
+        let script = WebPreview.jsPreparePDFExport(
+            options: PDFExportOptions(headerText: "O'Reilly\n标题", watermarkText: "水印"),
+            tocInnerHTML: "<p>目录</p>"
+        )
+        context.setObject(script, forKeyedSubscript: "source" as NSString)
+        context.evaluateScript("new Function(source)")
+        XCTAssertNil(context.exception, "\(String(describing: context.exception))")
+    }
     func testLocalAssetResolutionStaysInsideDocumentDirectory() throws {
         let fileManager = FileManager.default
         let parent = fileManager.temporaryDirectory
